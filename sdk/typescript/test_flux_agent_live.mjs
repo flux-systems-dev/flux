@@ -137,20 +137,31 @@ test('TypeScript Layer 2 Zero-Webpack Agent SDK live against fluxd', async (t) =
     }
   );
 
-  t.after(() => {
-    fluxdProc.kill('SIGTERM');
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+  t.after(async () => {
+    if (fluxdProc.exitCode === null && fluxdProc.signalCode === null) {
+      const exited = new Promise((resolve) => fluxdProc.once('exit', resolve));
+      fluxdProc.kill('SIGTERM');
+      const killTimer = setTimeout(() => {
+        if (fluxdProc.exitCode === null && fluxdProc.signalCode === null) {
+          fluxdProc.kill('SIGKILL');
+        }
+      }, 3_000);
+      killTimer.unref?.();
+      await exited;
+      clearTimeout(killTimer);
+    }
+    fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   });
 
   await waitTcp(grpcPort);
   await waitTcp(httpPort);
 
-  await t.test('01: single-file agent, Promise.all fan-out, 16 MiB binary CAS, E2EE & UI waterfall', async () => {
+  await t.test('01: single-file agent, Promise.all fan-out, 16 MiB binary CAS, E2EE & UI waterfall', async (subT) => {
     const client = await Client.connect({
       address: target,
       encryptionKey: 'correct-horse-battery-staple-ts-layer2',
     });
-    t.after(() => client.close());
+    subT.after(() => client.close());
 
     const raw16MiB = new Uint8Array(randomBytes(16 * 1024 * 1024));
     const expectedSha = createHash('sha256').update(raw16MiB).digest('hex');
@@ -226,12 +237,12 @@ test('TypeScript Layer 2 Zero-Webpack Agent SDK live against fluxd', async (t) =
     assert.equal(out.len, 16 * 1024 * 1024);
   });
 
-  await t.test('02: real OS SIGKILL worker crash & Replay Hydration with 0 duplicate side effects', async () => {
+  await t.test('02: real OS SIGKILL worker crash & Replay Hydration with 0 duplicate side effects', async (subT) => {
     const markerDir = fs.mkdtempSync(path.join(os.tmpdir(), 'flux_ts_sigkill_'));
     const client = await Client.connect({ address: target });
-    t.after(async () => {
+    subT.after(async () => {
       await client.close();
-      fs.rmSync(markerDir, { recursive: true, force: true });
+      fs.rmSync(markerDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     });
 
     const workerA = spawn(
@@ -279,9 +290,9 @@ test('TypeScript Layer 2 Zero-Webpack Agent SDK live against fluxd', async (t) =
     }
   });
 
-  await t.test('03: [FLUX1001] direct fetch determinism guard & [FLUX1100] replay cursor diff', async () => {
+  await t.test('03: [FLUX1001] direct fetch determinism guard & [FLUX1100] replay cursor diff', async (subT) => {
     const client = await Client.connect({ address: target });
-    t.after(() => client.close());
+    subT.after(() => client.close());
 
     const illegalFetchAgent = agent('tsIllegalFetch', async () => {
       await fetch(`http://127.0.0.1:${httpPort}/readyz`);
@@ -309,7 +320,18 @@ test('TypeScript Layer 2 Zero-Webpack Agent SDK live against fluxd', async (t) =
     const wV1 = new Worker(client, [v1Agent], { taskQueue: 'ts-diff-q' });
     await wV1.withRun(async () => {
       h = await client.startWithOptions(v1Agent, { id: 'ts-diff-1', taskQueue: 'ts-diff-q' });
-      await new Promise((r) => setTimeout(r, 400));
+      const parkDeadline = Date.now() + 10_000;
+      while (Date.now() < parkDeadline) {
+        const hist = await client.workflowService.getWorkflowExecutionHistory({
+          namespace: 'default',
+          execution: { workflowId: 'ts-diff-1', runId: h.runId },
+        });
+        const wftDoneCount = (hist.history?.events ?? []).filter((e) =>
+          Boolean(e.workflowTaskCompletedEventAttributes)
+        ).length;
+        if (wftDoneCount >= 2) break;
+        await new Promise((r) => setTimeout(r, 25));
+      }
     });
 
     const wV2 = new Worker(client, [v2Agent], { taskQueue: 'ts-diff-q' });
@@ -322,9 +344,9 @@ test('TypeScript Layer 2 Zero-Webpack Agent SDK live against fluxd', async (t) =
     });
   });
 
-  await t.test('04: sleep, waitFor, awakeable & 8-branch CoW bestOfN rollout', async () => {
+  await t.test('04: sleep, waitFor, awakeable & 8-branch CoW bestOfN rollout', async (subT) => {
     const client = await Client.connect({ address: target });
-    t.after(() => client.close());
+    subT.after(() => client.close());
 
     const publishedTokens = [];
     const specAgent = agent('tsSpeculativeAgent', async (ctx, prompt) => {
@@ -384,9 +406,9 @@ test('TypeScript Layer 2 Zero-Webpack Agent SDK live against fluxd', async (t) =
     assert.equal(res.prunedCount, 7);
   });
 
-  await t.test('05: entity() Virtual Object handlers, shared queries & ContinueAsNew compaction', async () => {
+  await t.test('05: entity() Virtual Object handlers, shared queries & ContinueAsNew compaction', async (subT) => {
     const client = await Client.connect({ address: target });
-    t.after(() => client.close());
+    subT.after(() => client.close());
 
     const AgentSession = entity('TsAgentSession', {
       compactEvery: 3,

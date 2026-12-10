@@ -1,6 +1,6 @@
 # `@flux-systems/temporal` (`v0.2.0`) — Flux TypeScript Companion & Zero-Webpack Agent SDK
 
-Ships two 100% Temporal-wire-compatible entrypoints in a single package:
+Ships two Temporal gRPC wire-compatible entrypoints in a single package:
 
 1. **`@flux-systems/temporal/agent` (Layer 2 — Zero-Webpack / Zero-V8-Isolate Agent & Entity SDK)**:
    - Runs directly on `@temporalio/client` with **zero `@temporalio/worker`, zero Webpack workflow bundling, and zero native Rust bridge**.

@@ -3,7 +3,7 @@
 
 Compiles single-file `@flux.agent` coroutines, inline lexical `await ctx.run("name", fn)` steps,
 speculative `await ctx.best_of_n(N, ...)`, durable `ctx.wait_for` / `ctx.awakeable`, and keyed
-Virtual Objects (`@flux.entity`) directly onto 100% standard Temporal `WorkflowService` gRPC
+Virtual Objects (`@flux.entity`) directly onto standard Temporal `WorkflowService` gRPC
 commands on `fluxd` (`localhost:7233` & `grpc.tryflux.dev:443`).
 """
 

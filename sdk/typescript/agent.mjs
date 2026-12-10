@@ -5,7 +5,7 @@
  * Compiles single-file `agent()` functions, inline lexical `await ctx.run('step', fn)` closures,
  * parallel `Promise.all([ctx.run(...), ...])` fan-out, speculative `await ctx.bestOfN(N, ...)`,
  * durable `ctx.sleep` / `ctx.waitFor` / `ctx.awakeable`, and keyed Virtual Objects (`entity()`)
- * directly onto 100% standard Temporal `WorkflowService` gRPC commands on `fluxd`.
+ * directly onto standard Temporal `WorkflowService` gRPC commands on `fluxd`.
  */
 
 import { AsyncLocalStorage } from 'node:async_hooks';
@@ -1051,16 +1051,31 @@ export class FluxAgentClient {
   async _awaitWorkflowResult(workflowId, runId = '', options = {}) {
     let curRun = runId || '';
     const deadline = options.timeoutMs ? Date.now() + options.timeoutMs : null;
+    const conn = this.temporalClient?.connection;
     while (true) {
       if (deadline !== null && Date.now() >= deadline) {
         throw new TimeoutErrorCompat(`Timed out awaiting workflow '${workflowId}'`);
       }
-      const resp = await this.workflowService.getWorkflowExecutionHistory({
-        namespace: this.namespace,
-        execution: { workflowId, runId: curRun },
-        waitNewEvent: true,
-        historyEventFilterType: FILTER_CLOSE_EVENT,
-      });
+      let resp;
+      try {
+        const fetchClose = () =>
+          this.workflowService.getWorkflowExecutionHistory({
+            namespace: this.namespace,
+            execution: { workflowId, runId: curRun },
+            waitNewEvent: true,
+            historyEventFilterType: FILTER_CLOSE_EVENT,
+          });
+        resp =
+          deadline !== null && conn && typeof conn.withDeadline === 'function'
+            ? await conn.withDeadline(deadline, fetchClose)
+            : await fetchClose();
+      } catch (err) {
+        const code = err?.code ?? err?.cause?.code;
+        if (deadline !== null && (code === 4 || Date.now() >= deadline)) {
+          throw new TimeoutErrorCompat(`Timed out awaiting workflow '${workflowId}'`);
+        }
+        throw err;
+      }
       const events = resp?.history?.events ?? [];
       if (events.length > 0) {
         const ev = events[events.length - 1];
@@ -1201,6 +1216,7 @@ export class Worker {
     this._agents = new Map([[COHORT_BARRIER_WF, buildCohortBarrierAgent()]]);
     this._stopped = false;
     this._bgPromise = null;
+    this._pollAbort = null;
 
     for (const item of items) {
       if (item?.kind === 'agent') {
@@ -1219,14 +1235,41 @@ export class Worker {
 
   start() {
     this._stopped = false;
+    this._pollAbort = new AbortController();
     this._bgPromise = this.run();
     return this;
   }
 
   async stop() {
     this._stopped = true;
-    // Allow loop iterations to exit cleanly
-    await new Promise((r) => setTimeout(r, 25));
+    const wfs = this.client?.workflowService;
+    if (wfs && typeof wfs.shutdownWorker === 'function') {
+      try {
+        await wfs.shutdownWorker({
+          namespace: this.client.namespace,
+          stickyTaskQueue: '',
+          identity: this.identity,
+          taskQueue: this.taskQueue,
+        });
+      } catch {
+        // Fallback to client-side AbortSignal stream cancellation below
+      }
+    }
+    this._pollAbort?.abort();
+    const bg = this._bgPromise;
+    this._bgPromise = null;
+    if (bg) {
+      await bg;
+    }
+  }
+
+  _callPollRpc(fn) {
+    const conn = this.client?.temporalClient?.connection;
+    const sig = this._pollAbort?.signal;
+    if (conn && typeof conn.withAbortSignal === 'function' && sig) {
+      return conn.withAbortSignal(sig, fn);
+    }
+    return fn();
   }
 
   async withRun(fn) {
@@ -1240,6 +1283,10 @@ export class Worker {
   }
 
   async run() {
+    if (!this._pollAbort || this._pollAbort.signal.aborted) {
+      this._pollAbort = new AbortController();
+    }
+    this._stopped = false;
     const loops = [];
     for (let i = 0; i < this.workflowPollers; i++) loops.push(this._pollWorkflowsLoop());
     for (let i = 0; i < this.activityPollers; i++) loops.push(this._pollActivitiesLoop());
@@ -1545,13 +1592,28 @@ export class Worker {
     const wfs = this.client.workflowService;
     while (!this._stopped) {
       try {
-        const resp = await wfs.pollWorkflowTaskQueue({
-          namespace: this.client.namespace,
-          taskQueue: { name: this.taskQueue, kind: TQ_KIND_NORMAL },
-          identity: this.identity,
-        });
-        if (this._stopped) return;
+        const resp = await this._callPollRpc(() =>
+          wfs.pollWorkflowTaskQueue({
+            namespace: this.client.namespace,
+            taskQueue: { name: this.taskQueue, kind: TQ_KIND_NORMAL },
+            identity: this.identity,
+          })
+        );
         if (resp?.taskToken && resp.taskToken.length > 0) {
+          if (this._stopped) {
+            try {
+              await wfs.respondWorkflowTaskFailed({
+                taskToken: resp.taskToken,
+                cause: WFT_CAUSE_UNHANDLED,
+                failure: { message: 'Worker stopped before executing leased workflow task' },
+                identity: this.identity,
+                namespace: this.client.namespace,
+              });
+            } catch {
+              // Ignore errors if connection is already closing
+            }
+            return;
+          }
           await this._handleWorkflowTask(resp);
         }
       } catch {
@@ -1570,13 +1632,30 @@ export class Worker {
       }
       if (this._stopped) break;
       try {
-        const resp = await wfs.pollActivityTaskQueue({
-          namespace: this.client.namespace,
-          taskQueue: { name: this.taskQueue, kind: TQ_KIND_NORMAL },
-          identity: this.identity,
-        });
-        if (this._stopped) break;
+        const resp = await this._callPollRpc(() =>
+          wfs.pollActivityTaskQueue({
+            namespace: this.client.namespace,
+            taskQueue: { name: this.taskQueue, kind: TQ_KIND_NORMAL },
+            identity: this.identity,
+          })
+        );
         if (resp?.taskToken && resp.taskToken.length > 0) {
+          if (this._stopped) {
+            try {
+              await wfs.respondActivityTaskFailed({
+                taskToken: resp.taskToken,
+                failure: {
+                  message: 'Worker stopped before executing leased activity task',
+                  applicationFailureInfo: { type: 'WorkerShutdown', nonRetryable: false },
+                },
+                identity: this.identity,
+                namespace: this.client.namespace,
+              });
+            } catch {
+              // Ignore errors if connection is already closing
+            }
+            break;
+          }
           const p = this._handleActivityTask(resp).finally(() => inFlight.delete(p));
           inFlight.add(p);
         }

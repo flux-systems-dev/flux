@@ -1,6 +1,6 @@
 # `flux-temporal` (`v0.2.0`) — Flux Python Companion & Native Agent SDK
 
-Ships two 100% Temporal-wire-compatible Python modules in a single package:
+Ships two Temporal gRPC wire-compatible Python modules in a single package:
 
 1. **`flux` (Layer 2 — Zero-Sandbox Single-File Agent & Entity SDK)**:
    - Write durable `@flux.agent` coroutines with normal top-level Python imports (`openai`, `httpx`, `pydantic`, `numpy`), inline `await ctx.run("step", lambda: ...)` closures, `await asyncio.gather(ctx.run(...), ...)` parallel tool fan-out, automatic 5s heartbeats, `SIGKILL` worker crash failover hydration, `[FLUX1001]`/`[FLUX1100]` determinism guards, `ctx.sleep`, `ctx.wait_for`, `ctx.awakeable`, `await ctx.best_of_n(N, ...)`, and keyed Virtual Objects (`@flux.entity`).

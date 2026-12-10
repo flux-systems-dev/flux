@@ -48,7 +48,7 @@ from temporalio.worker import Worker
 async def greet(name: str) -> str:
     return f"Hello, {name}!"
 
-@workflow.defn(sandboxed=False)
+@workflow.defn
 class GreetingWorkflow:
     @workflow.run
     async def run(self, name: str) -> str:

@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "flux-temporal"
+version = "0.2.0"
+description = "Canonical Flux companion for the Temporal Python SDK: 64 MiB CAS defaults, zero-knowledge E2EE codec, and sub-microsecond Copy-on-Write workflow.fork(N), prune, and Best-of-N rollouts"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "Apache-2.0 OR MIT" }
+dependencies = [
+    "temporalio>=1.20.0",
+]
+
+[project.optional-dependencies]
+e2ee = [
+    "cryptography>=42.0.0",
+]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["flux_temporal*", "flux*"]
+
+[project.urls]
+Homepage = "https://tryflux.dev"
+Repository = "https://github.com/flux-systems-dev/flux"

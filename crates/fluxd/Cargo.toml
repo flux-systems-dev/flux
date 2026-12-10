@@ -1,0 +1,27 @@
+[package]
+name = "fluxd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+official-release-telemetry = []
+
+[dependencies]
+flux-proto.workspace = true
+flux-io.workspace = true
+flux-wal.workspace = true
+flux-core.workspace = true
+flux-temporal-edge.workspace = true
+tokio.workspace = true
+tonic.workspace = true
+clap.workspace = true
+getrandom.workspace = true
+fs2.workspace = true
+rustls.workspace = true
+tokio-rustls.workspace = true
+rustls-pemfile.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

@@ -1,0 +1,39 @@
+name: Bug Report
+description: Report a bug or Temporal SDK wire-compatibility issue in fluxd
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: A clear description of the unexpected behavior or error message.
+    validations:
+      required: true
+  - type: dropdown
+    id: sdk
+    attributes:
+      label: Temporal SDK / Client
+      options:
+        - Python (temporalio)
+        - TypeScript (@temporalio/*)
+        - Go (go.temporal.io/sdk)
+        - Java (io.temporal:temporal-sdk)
+        - Ruby (temporalio)
+        - PHP (temporal/sdk + RoadRunner)
+        - Temporal CLI / Other
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Environment & Version
+      description: OS, Docker image digest or fluxd commit, and SDK version.
+      placeholder: "macOS 15 / Ubuntu 24.04, fluxd v0.1.0, temporalio 1.9.0"
+  - type: textarea
+    id: repro
+    attributes:
+      label: Minimal Reproduction Steps
+      description: Minimal code snippet or commands to reproduce the issue.
+    validations:
+      required: true

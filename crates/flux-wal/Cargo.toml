@@ -1,0 +1,11 @@
+[package]
+name = "flux-wal"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+flux-io.workspace = true
+xxhash-rust.workspace = true
+blake3.workspace = true
+hashbrown.workspace = true

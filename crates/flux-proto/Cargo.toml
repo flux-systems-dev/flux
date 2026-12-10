@@ -1,0 +1,21 @@
+[package]
+name = "flux-proto"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+doctest = false
+
+[dependencies]
+bytes.workspace = true
+prost.workspace = true
+prost-types.workspace = true
+tonic.workspace = true
+tonic-types.workspace = true
+
+[build-dependencies]
+prost.workspace = true
+prost-types.workspace = true
+protox.workspace = true
+tonic-build.workspace = true

@@ -1,0 +1,23 @@
+# Verified Temporal SDK & API Baselines Tested Against Flux
+#
+# Checked by `./scripts/check-temporal-sdk-releases.py` (locally and in the weekly
+# `.github/workflows/temporal-compat-canary.yml` workflow) against GitHub releases,
+# PyPI (`temporalio`), npm (`@temporalio/client`), and the Go module proxy.
+#
+# When upstream publishes a newer release:
+#   1. Run `./scripts/sync-temporal-protos.sh` to pull new `temporalio/api` protos and
+#      satisfy `crates/flux-temporal-edge/src/proto_compat_gate.rs`.
+#   2. Re-verify the updated SDK suite against Flux and bump the baseline below.
+
+[sdks]
+sdk-python = "1.37.0"
+sdk-typescript = "v1.27.0"
+sdk-go = "v1.52.0"
+sdk-java = "v1.41.1"
+sdk-dotnet = "1.22.0"
+sdk-rust = "v1.3.0"
+
+[api]
+temporal-api = "v1.64.4"
+snapshot_date = "2026-12-03"
+upstream_commit = "62b3a9eeabc6"

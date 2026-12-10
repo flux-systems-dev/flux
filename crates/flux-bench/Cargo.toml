@@ -1,0 +1,16 @@
+[package]
+name = "flux-bench"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+flux-io.workspace = true
+flux-wal.workspace = true
+flux-core.workspace = true
+flux-temporal-edge.workspace = true
+hdrhistogram.workspace = true
+tokio.workspace = true
+tokio-stream.workspace = true
+tonic.workspace = true
+prost.workspace = true

@@ -1,0 +1,73 @@
+Flux (fluxd)
+Copyright (c) 2026 The Flux Authors, operating as Flux Systems (https://tryflux.dev).
+All Rights Reserved.
+
+================================================================================
+1. COMPONENT LICENSING
+================================================================================
+
+- Server & Core Engine Crates (`crates/*`):
+  Licensed under the Business Source License 1.1 (`BUSL-1.1`); see `LICENSE`.
+  Effective four (4) years from the first public distribution of each version,
+  that version automatically converts to the Apache License, Version 2.0.
+
+- Client Companion SDKs (`sdk/*`) & Compatibility Suites (`tests/*`):
+  Dual-licensed, at your option, under the Apache License, Version 2.0
+  (`sdk/LICENSE-APACHE`, `tests/LICENSE-APACHE`) or the MIT License
+  (`sdk/LICENSE-MIT`, `tests/LICENSE-MIT`).
+
+- Third-Party Open-Source Components:
+  See `THIRD_PARTY_NOTICES.md` and `crates/flux-proto/proto/LICENSE-temporal-api`.
+
+================================================================================
+2. DISCLAIMER OF WARRANTIES & LIMITATION OF LIABILITY
+================================================================================
+
+TO THE MAXIMUM EXTENT PERMITTED BY APPLICABLE LAW, ALL SOFTWARE, SOURCE CODE,
+BINARIES, CONTAINER IMAGES, SCRIPTS, AND DOCUMENTATION IN THIS REPOSITORY ARE
+PROVIDED "AS IS" AND "AS AVAILABLE", WITH ALL FAULTS AND WITHOUT WARRANTY OF
+ANY KIND, EXPRESS, IMPLIED, OR STATUTORY, INCLUDING WITHOUT LIMITATION ANY
+WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE, TITLE,
+NON-INFRINGEMENT, ACCURACY, DURABILITY, OR UNINTERRUPTED OR ERROR-FREE
+OPERATION.
+
+TO THE MAXIMUM EXTENT PERMITTED BY APPLICABLE LAW, IN NO EVENT SHALL THE FLUX
+AUTHORS, FLUX SYSTEMS, ITS AFFILIATES, MAINTAINERS, OR CONTRIBUTORS BE LIABLE
+FOR ANY CLAIM, DAMAGES, OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
+STRICT LIABILITY, TORT (INCLUDING NEGLIGENCE), OR OTHERWISE, ARISING FROM, OUT
+OF, OR IN CONNECTION WITH THE SOFTWARE OR THE USE OF OR INABILITY TO USE THE
+SOFTWARE, INCLUDING WITHOUT LIMITATION ANY DIRECT, INDIRECT, INCIDENTAL,
+SPECIAL, EXEMPLARY, PUNITIVE, OR CONSEQUENTIAL DAMAGES, LOSS OR CORRUPTION OF
+DATA OR WORKFLOW STATE, DUPLICATE, DELAYED, OR FAILED WORKFLOW OR ACTIVITY
+EXECUTIONS, DOWNSTREAM SIDE EFFECTS, SERVICE INTERRUPTION, PROCUREMENT OF
+SUBSTITUTE GOODS OR SERVICES, OR LOST PROFITS OR REVENUE, EVEN IF ADVISED OF
+THE POSSIBILITY OF SUCH DAMAGES.
+
+================================================================================
+3. OPERATIONAL RESPONSIBILITY & HIGH-RISK SYSTEMS EXCLUSION
+================================================================================
+
+Users deploying or testing Flux are solely responsible for:
+  (a) designing idempotent activities and downstream side-effect keys;
+  (b) maintaining independent backups of persistent storage (`--data-dir`); and
+  (c) validating compatibility and failure behavior prior to production use.
+
+This software is NOT fault-tolerant and is NOT designed, intended, or
+authorized for use in hazardous or safety-critical environments requiring
+fail-safe performance, including medical or life-support devices, nuclear
+facilities, aircraft navigation or communication systems, air traffic control,
+weapons systems, or autonomous vehicles, in which a software error or failure
+could lead directly to death, personal injury, or severe physical or
+environmental damage.
+
+Use of Flux Cloud (`https://tryflux.dev`, `grpc.tryflux.dev`) and official
+Flux Systems hosted services is additionally governed by the Flux Terms of
+Service at https://tryflux.dev/terms.
+
+================================================================================
+4. TRADEMARKS
+================================================================================
+
+"Temporal" is a trademark of Temporal Technologies Inc. Flux Systems is an
+independent project and is not affiliated with, sponsored by, or endorsed by
+Temporal Technologies Inc.

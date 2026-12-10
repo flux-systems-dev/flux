@@ -1,0 +1,27 @@
+syntax = "proto3";
+
+package flux.v1;
+
+import "temporal/api/common/v1/message.proto";
+
+message ForkWorkflowExecutionRequest {
+    string namespace = 1;
+    temporal.api.common.v1.WorkflowExecution parent_execution = 2;
+    uint32 branch_count = 3;
+    string request_id = 4;
+    bool wake_sleeping_timers = 5;
+}
+
+message ForkWorkflowExecutionResponse {
+    repeated temporal.api.common.v1.WorkflowExecution child_executions = 1;
+    uint64 fork_latency_ns = 2;
+}
+
+message PruneWorkflowBranchesRequest {
+    string namespace = 1;
+    repeated temporal.api.common.v1.WorkflowExecution executions_to_prune = 2;
+}
+
+message PruneWorkflowBranchesResponse {
+    uint32 pruned_count = 1;
+}

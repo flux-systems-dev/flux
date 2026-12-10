@@ -1,0 +1,23 @@
+{
+    "name": "flux/php-temporal-compat",
+    "description": "Official Temporal PHP SDK + Spiral RoadRunner E2E compatibility test suite for Flux (fluxd)",
+    "type": "project",
+    "require": {
+        "php": "^8.3",
+        "ext-grpc": "*",
+        "ext-protobuf": "*",
+        "ext-sockets": "*",
+        "ext-pcntl": "*",
+        "temporal/sdk": "^2.10",
+        "spiral/roadrunner-worker": "^3.0"
+    },
+    "autoload": {
+        "psr-4": {
+            "FluxCompat\\": "src/"
+        }
+    },
+    "config": {
+        "sort-packages": true,
+        "optimize-autoloader": true
+    }
+}

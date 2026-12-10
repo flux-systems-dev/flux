@@ -1,0 +1,12 @@
+[package]
+name = "flux-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+flux-io.workspace = true
+flux-wal.workspace = true
+libc.workspace = true
+xxhash-rust.workspace = true
+hashbrown.workspace = true

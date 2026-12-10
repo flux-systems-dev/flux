@@ -1,0 +1,11 @@
+target/
+.git/
+.github/
+.flux-dev/
+flux-data/
+sdk/
+tests/
+*.db
+*.sqlite*
+*.flux.*
+.DS_Store

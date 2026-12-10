@@ -1,0 +1,21 @@
+services:
+  fluxd:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: fluxd
+    ports:
+      - "7233:7233"
+      - "9090:9090"
+    environment:
+      FLUX_TELEMETRY: "${FLUX_TELEMETRY:-1}"
+    volumes:
+      - flux_data:/var/lib/flux
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:9090/healthz"]
+      interval: 5s
+      timeout: 2s
+      retries: 5
+
+volumes:
+  flux_data:

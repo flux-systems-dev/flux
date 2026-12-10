@@ -1,0 +1,24 @@
+# Upstream Temporal Protobuf Pin & Sync Manifest
+#
+# Updating `crates/flux-proto/proto/temporal/api` via `./scripts/sync-temporal-protos.sh`
+# automatically triggers two hard gates:
+#   1. Compile-time exhaustive Rust struct destructuring (`crates/flux-temporal-edge/src/proto_compat_gate.rs`)
+#      forbidding `..` on core write, command, poll, and capability messages.
+#   2. Descriptor ledger tests over `flux_proto::FILE_DESCRIPTOR_SET` verifying every
+#      `WorkflowService` / `OperatorService` RPC, `CommandType` enum variant, and
+#      `GetSystemInfoResponse.Capabilities` flag is explicitly classified.
+
+[upstream]
+repository = "https://github.com/temporalio/api"
+snapshot_date = "2026-12-03"
+sync_script = "scripts/sync-temporal-protos.sh"
+
+[entrypoints]
+workflow_service = "proto/temporal/api/workflowservice/v1/service.proto"
+operator_service = "proto/temporal/api/operatorservice/v1/service.proto"
+error_details = "proto/temporal/api/errordetails/v1/message.proto"
+sdk_task_complete_metadata = "proto/temporal/api/sdk/v1/task_complete_metadata.proto"
+sdk_user_metadata = "proto/temporal/api/sdk/v1/user_metadata.proto"
+sdk_workflow_metadata = "proto/temporal/api/sdk/v1/workflow_metadata.proto"
+export = "proto/temporal/api/export/v1/message.proto"
+flux_extensions = "proto/flux/v1/fork.proto"

@@ -57,6 +57,10 @@ docker run --rm -p 7233:7233 -p 9090:9090 public.ecr.aws/q2q3q6n9/fluxd:latest
 * **Built-in Web Console:** `http://localhost:9090/ui/`
 * **Health & Metrics:** `http://localhost:9090/healthz` and `http://localhost:9090/metrics`
 
+### Prebuilt binaries (macOS & Linux)
+
+Download standalone `fluxd` archives (`aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`) and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/flux-systems-dev/flux/releases/latest).
+
 ### Build from source
 
 See [Building & Developing Locally](./docs/local-development.md) for building `fluxd` with Cargo on macOS and Linux.
@@ -73,6 +77,7 @@ See [Building & Developing Locally](./docs/local-development.md) for building `f
 ## Community & Support
 
 * [Read the Documentation](https://tryflux.dev/docs) for full API and configuration guides.
+* [Join GitHub Discussions](https://github.com/flux-systems-dev/flux/discussions) for Q&A, architecture discussions, and deployment help.
 * [Open a GitHub Issue](https://github.com/flux-systems-dev/flux/issues) to report a bug or request a feature.
 * [Follow @tryflux_dev on X](https://x.com/tryflux_dev) for release updates.
 * Email [engineering@tryflux.dev](mailto:engineering@tryflux.dev) for questions or support.

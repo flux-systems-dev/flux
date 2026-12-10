@@ -10,7 +10,7 @@ Thank you for your interest in contributing to Flux! Bug reports, Temporal SDK c
 
 ## Building & Testing Locally
 
-Follow [docs/local-development.md](./docs/local-development.md) to set up `rustc` (`1.85+`) and `protoc`, then run:
+Follow [docs/local-development.md](./docs/local-development.md) to set up `rustc` (`1.89+`) and `protoc`, then run:
 
 ```bash
 cargo build --release --workspace --locked

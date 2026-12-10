@@ -81,7 +81,7 @@ def _run_sigkill_child_worker(target: str, marker_dir: str, mode: str) -> None:
 class TestFluxLayer2Live(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
-        fluxd_bin = pathlib.Path(os.environ.get("FLUXD_BIN") or (pathlib.Path(os.environ.get("CARGO_TARGET_DIR", str(REPO_ROOT / "target"))) / "release" / "fluxd"))
+        fluxd_bin = Path(os.environ.get("FLUXD_BIN") or (Path(os.environ.get("CARGO_TARGET_DIR", str(REPO_ROOT / "target"))) / "release" / "fluxd"))
         if not fluxd_bin.exists():
             raise RuntimeError(f"Missing release binary at {fluxd_bin}")
 

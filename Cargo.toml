@@ -13,16 +13,17 @@ members = [
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
+rust-version = "1.89"
 license = "BUSL-1.1"
 repository = "https://github.com/flux-systems-dev/flux"
 homepage = "https://tryflux.dev"
 
 [workspace.dependencies]
-flux-proto = { path = "crates/flux-proto" }
-flux-io = { path = "crates/flux-io" }
-flux-wal = { path = "crates/flux-wal" }
-flux-core = { path = "crates/flux-core" }
-flux-temporal-edge = { path = "crates/flux-temporal-edge" }
+flux-proto = { version = "0.1.0", path = "crates/flux-proto" }
+flux-io = { version = "0.1.0", path = "crates/flux-io" }
+flux-wal = { version = "0.1.0", path = "crates/flux-wal" }
+flux-core = { version = "0.1.0", path = "crates/flux-core" }
+flux-temporal-edge = { version = "0.1.0", path = "crates/flux-temporal-edge" }
 
 libc = "0.2"
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
@@ -58,7 +59,7 @@ sha2 = "0.10"
 getrandom = "0.2"
 fs2 = "0.4"
 clap = { version = "4.5", features = ["derive", "env"] }
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.41", features = ["bundled"] }
 croner = "2"
 chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
 chrono-tz = "0.10"

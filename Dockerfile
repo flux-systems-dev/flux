@@ -7,7 +7,7 @@
 # Build locally from source:
 #   docker build -t fluxd:local .
 
-FROM --platform=$BUILDPLATFORM rust:1.88-bookworm AS builder
+FROM --platform=$BUILDPLATFORM rust:1-bookworm AS builder
 ARG TARGETARCH
 ARG FLUX_CARGO_FEATURES=""
 

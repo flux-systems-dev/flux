@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Ask a Question or Architecture Discussion
+    url: https://github.com/flux-systems-dev/flux/discussions
+    about: Use GitHub Discussions for usage questions, deployment help, and Temporal migration Q&A.
+  - name: Report a Security Vulnerability Privately
+    url: https://github.com/flux-systems-dev/flux/security/advisories/new
+    about: Please report suspected security vulnerabilities privately rather than opening a public issue.

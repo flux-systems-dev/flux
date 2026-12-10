@@ -2,7 +2,7 @@
 
 ## Prerequisites
 
-* **Rust:** Stable toolchain `1.85+` ([rustup.rs](https://rustup.rs))
+* **Rust:** Stable toolchain `1.89+` ([rustup.rs](https://rustup.rs))
 * **Protocol Buffers compiler (`protoc`):**
   * **macOS:** `brew install protobuf`
   * **Ubuntu / Debian:** `sudo apt-get update && sudo apt-get install -y protobuf-compiler pkg-config`

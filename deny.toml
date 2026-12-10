@@ -1,0 +1,51 @@
+# cargo-deny policy for Flux (fluxd)
+# Enforces zero GPL/AGPL/SSPL copyleft dependencies, zero active RustSec CVEs,
+# and forbids untrusted crate registries or git sources.
+
+[graph]
+all-features = true
+
+[advisories]
+version = 2
+yanked = "deny"
+ignore = [
+    # Informational "unmaintained" notices on upstream ecosystem crates (not security vulnerabilities):
+    { id = "RUSTSEC-2025-0134", reason = "rustls-pemfile is a transitive dependency of tonic 0.12; thin wrapper over maintained rustls-pki-types" },
+    { id = "RUSTSEC-2026-0543", reason = "chrono is required by croner for Temporal cron schedule timezone evaluation; no security issue" },
+    { id = "RUSTSEC-2026-0555", reason = "chrono-tz is paired with chrono for IANA timezone schedule evaluation; no security issue" },
+]
+
+[licenses]
+version = 2
+confidence-threshold = 0.8
+allow = [
+    "BUSL-1.1",
+    "MIT",
+    "MIT-0",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Unicode-3.0",
+    "Zlib",
+    "BSL-1.0",
+    "CC0-1.0",
+    "0BSD",
+    "Unlicense",
+]
+
+[licenses.private]
+ignore = false
+registries = []
+
+[bans]
+multiple-versions = "allow"
+wildcards = "deny"
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

@@ -382,6 +382,12 @@ async def fork(
         explicit_client = handle_or_client
         handle = branch_count_or_handle
         branch_count = 16 if maybe_branch_count is None else maybe_branch_count
+    elif isinstance(branch_count_or_handle, str) and hasattr(handle_or_client, "get_workflow_handle"):
+        explicit_client = handle_or_client
+        handle = handle_or_client.get_workflow_handle(
+            branch_count_or_handle, run_id=str(run_id) if run_id else None
+        )
+        branch_count = 16 if maybe_branch_count is None else maybe_branch_count
     else:
         explicit_client = None
         handle = handle_or_client

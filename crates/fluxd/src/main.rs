@@ -1543,9 +1543,11 @@ async fn run_server(args: ServerArgs, is_dev_mode: bool) -> Result<(), Box<dyn s
     let shutdown_started = std::sync::Arc::new(tokio::sync::Notify::new());
     let shutdown_started_sig = std::sync::Arc::clone(&shutdown_started);
     let operator_svc = grpc_svc.operator_service();
+    let health_svc = grpc_svc.health_service();
     let serve_fut = server_builder
         .add_service(grpc_svc)
         .add_service(operator_svc)
+        .add_service(health_svc)
         .serve_with_incoming_shutdown(incoming, async move {
             #[cfg(unix)]
             {

@@ -82,21 +82,22 @@ Open `http://localhost:9090/ui/` to inspect the completed execution and its even
 
 ## 3. Fork a running workflow
 
-Install the optional `Apache-2.0 OR MIT` Python companion package from [`sdk/python`](../sdk/python) to unlock `64 MiB` gRPC message limits and typed `fork_workflow` / `prune_branches` helpers:
+Install the optional `Apache-2.0 OR MIT` Python companion package (`https://tryflux.dev/sdk/flux_temporal-0.2.0-py3-none-any.whl`, or `./sdk/python` from a local clone) to unlock `64 MiB` gRPC message limits and typed `fork_workflow` / `prune_branches` helpers:
 
 ```bash
-pip install ./sdk/python
+pip install "https://tryflux.dev/sdk/flux_temporal-0.2.0-py3-none-any.whl"
 ```
 
 ```python
 from flux_temporal import Client, fork_workflow, prune_branches
 
 client = await Client.connect("localhost:7233", namespace="default")
+handle = client.get_workflow_handle("my-running-agent-id")
 
 # Split an active workflow execution into 4 parallel live branches from its current checkpoint:
-forked = await fork_workflow(client, "my-running-agent-id", 4)
-for branch in forked.branches:
-    print(branch.branch_id, branch.run_id)
+forked = await fork_workflow(handle, 4)
+for branch in forked.child_executions:
+    print(branch.workflow_id, branch.run_id)
 ```
 
 ## 4. Use Flux in GitHub Actions CI

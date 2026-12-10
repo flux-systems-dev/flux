@@ -442,6 +442,10 @@ pub struct ShardQueueStats {
     pub queued_workflow_tasks: usize,
     pub queued_activity_tasks: usize,
     pub in_flight_activities: usize,
+    #[serde(default)]
+    pub oldest_queued_wf_age_ms: u64,
+    #[serde(default)]
+    pub oldest_queued_act_age_ms: u64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -3983,7 +3987,7 @@ fn route_shard_idx(shards_len: usize, namespace: &str, workflow_id: &str) -> usi
     (root_id as usize) % shards_len
 }
 
-async fn call_shard_ui_inspect(
+pub(crate) async fn call_shard_ui_inspect(
     shards: &[ShardEdgeHandle],
     shard_idx: usize,
     req: InternalUiInspectRequest,

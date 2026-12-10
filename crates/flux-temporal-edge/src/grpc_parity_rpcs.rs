@@ -31,10 +31,57 @@ impl tonic::codegen::Service<HttpRequest<BoxBody>> for TemporalOperatorServiceSe
     }
 }
 
+/// Standard `grpc.health.v1.Health` service mounted alongside `WorkflowService` and
+/// `OperatorService` so `temporal operator cluster health` and `grpc_health_probe`
+/// receive `SERVING` (`1`) while healthy and `NOT_SERVING` (`2`) while draining.
+#[derive(Clone)]
+pub struct GrpcHealthServiceServer(TemporalWorkflowServiceServer);
+
+impl NamedService for GrpcHealthServiceServer {
+    const NAME: &'static str = "grpc.health.v1.Health";
+}
+
+impl tonic::codegen::Service<HttpRequest<BoxBody>> for GrpcHealthServiceServer {
+    type Response = HttpResponse<BoxBody>;
+    type Error = Infallible;
+    type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        self.0.poll_ready(cx)
+    }
+
+    fn call(&mut self, req: HttpRequest<BoxBody>) -> Self::Future {
+        self.0.call(req)
+    }
+}
+
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct GrpcHealthCheckRequest {
+    #[prost(string, tag = "1")]
+    pub service: String,
+}
+
+impl crate::request_validation::FrontendRequest for GrpcHealthCheckRequest {
+    fn namespace_rule(&self) -> crate::request_validation::NamespaceRule<'_> {
+        crate::request_validation::NamespaceRule::Unchecked
+    }
+}
+
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct GrpcHealthCheckResponse {
+    #[prost(int32, tag = "1")]
+    pub status: i32,
+}
+
 impl TemporalWorkflowServiceServer {
     /// The `OperatorService` face of this server, to mount next to it.
     pub fn operator_service(&self) -> TemporalOperatorServiceServer {
         TemporalOperatorServiceServer(self.clone())
+    }
+
+    /// Standard `grpc.health.v1.Health` face of this server.
+    pub fn health_service(&self) -> GrpcHealthServiceServer {
+        GrpcHealthServiceServer(self.clone())
     }
 
     pub(super) async fn handle_scan_workflow_executions(

@@ -10113,6 +10113,11 @@ fn handle_ui_shard_inspect_on_core<D: IoDriver>(
                     && !slot.workflow_task_leased
                 {
                     entry.queued_workflow_tasks += 1;
+                    if slot.last_active_ms > 0 {
+                        entry.oldest_queued_wf_age_ms = entry
+                            .oldest_queued_wf_age_ms
+                            .max(now.saturating_sub(slot.last_active_ms));
+                    }
                 }
                 for i in 0..(slot.extra_act_count as usize) {
                     let aid = slot.extra_act_ids[i];
@@ -10137,6 +10142,11 @@ fn handle_ui_shard_inspect_on_core<D: IoDriver>(
                         a_entry.in_flight_activities += 1;
                     } else if st == 0 && !is_paused {
                         a_entry.queued_activity_tasks += 1;
+                        if slot.last_active_ms > 0 {
+                            a_entry.oldest_queued_act_age_ms = a_entry
+                                .oldest_queued_act_age_ms
+                                .max(now.saturating_sub(slot.last_active_ms));
+                        }
                     }
                 }
             });
@@ -33577,6 +33587,65 @@ impl tonic::codegen::Service<HttpRequest<BoxBody>> for TemporalWorkflowServiceSe
                                     inner.task_queue_type
                                 };
                                 let cutoff = now_epoch_ms().saturating_sub(60_000);
+                                #[allow(deprecated)]
+                                let want_stats = inner.report_stats || inner.api_mode == 1;
+                                #[allow(deprecated)]
+                                let want_legacy_status = inner.include_task_queue_status;
+
+                                let (wf_backlog, wf_oldest_age_ms, act_backlog, act_oldest_age_ms) =
+                                    if want_stats || want_legacy_status {
+                                        let mut wf_q: i64 = 0;
+                                        let mut wf_age: u64 = 0;
+                                        let mut act_q: i64 = 0;
+                                        let mut act_age: u64 = 0;
+                                        for idx in 0..svc.shards.len() {
+                                            if let Ok(
+                                                crate::ui_api::InternalUiInspectResponse::TimersAndQueues {
+                                                    queues,
+                                                    ..
+                                                },
+                                            ) = crate::ui_api::call_shard_ui_inspect(
+                                                &svc.shards,
+                                                idx,
+                                                crate::ui_api::InternalUiInspectRequest::TimersAndQueues {
+                                                    namespace_filter: Some(ns_norm.clone()),
+                                                },
+                                            )
+                                            .await
+                                            {
+                                                for sq in queues {
+                                                    if sq.namespace == ns_norm
+                                                        && sq.task_queue == tq_name
+                                                    {
+                                                        wf_q = wf_q.saturating_add(
+                                                            sq.queued_workflow_tasks as i64,
+                                                        );
+                                                        wf_age =
+                                                            wf_age.max(sq.oldest_queued_wf_age_ms);
+                                                        act_q = act_q.saturating_add(
+                                                            sq.queued_activity_tasks as i64,
+                                                        );
+                                                        act_age = act_age
+                                                            .max(sq.oldest_queued_act_age_ms);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        (wf_q, wf_age, act_q, act_age)
+                                    } else {
+                                        (0, 0, 0, 0)
+                                    };
+
+                                let build_tq_stats = |backlog: i64, oldest_ms: u64| TaskQueueStats {
+                                    approximate_backlog_count: backlog,
+                                    approximate_backlog_age: Some(ProtoDuration::from_millis(
+                                        if backlog > 0 { oldest_ms } else { 0 },
+                                    )),
+                                    tasks_add_rate: 0.0,
+                                    tasks_dispatch_rate: 0.0,
+                                    rate_limiting_active: false,
+                                };
+
                                 let mut pollers = Vec::new();
                                 let mut types_info = HashMap::new();
                                 if let Ok(reg) = svc.poller_registry.lock() {
@@ -33602,11 +33671,18 @@ impl tonic::codegen::Service<HttpRequest<BoxBody>> for TemporalWorkflowServiceSe
                                                 }
                                             }
                                         }
+                                        let per_type_stats = want_stats.then(|| {
+                                            if t_kind == 2 {
+                                                build_tq_stats(act_backlog, act_oldest_age_ms)
+                                            } else {
+                                                build_tq_stats(wf_backlog, wf_oldest_age_ms)
+                                            }
+                                        });
                                         types_info.insert(
                                             t_kind,
                                             TaskQueueTypeInfo {
                                                 pollers: t_pollers,
-                                                ..Default::default()
+                                                stats: per_type_stats,
                                             },
                                         );
                                     }
@@ -33619,10 +33695,27 @@ impl tonic::codegen::Service<HttpRequest<BoxBody>> for TemporalWorkflowServiceSe
                                         task_reachability: 1, // REACHABLE
                                     },
                                 );
+                                let top_stats = want_stats.then(|| {
+                                    if tq_type == 2 {
+                                        build_tq_stats(act_backlog, act_oldest_age_ms)
+                                    } else {
+                                        build_tq_stats(wf_backlog, wf_oldest_age_ms)
+                                    }
+                                });
+                                let top_status = want_legacy_status.then(|| TaskQueueStatus {
+                                    backlog_count_hint: if tq_type == 2 {
+                                        act_backlog
+                                    } else {
+                                        wf_backlog
+                                    },
+                                    ..Default::default()
+                                });
                                 #[allow(deprecated)]
                                 let dtq_resp = DescribeTaskQueueResponse {
                                     pollers,
+                                    task_queue_status: top_status,
                                     versions_info,
+                                    stats: top_stats,
                                     ..Default::default()
                                 };
                                 Ok(Response::new(dtq_resp))
@@ -34544,6 +34637,26 @@ impl tonic::codegen::Service<HttpRequest<BoxBody>> for TemporalWorkflowServiceSe
                         move |r| {
                             let svc = svc_clone.clone();
                             async move { svc.handle_operator_list_clusters(r).await }
+                        }
+                    )
+                }
+                "/grpc.health.v1.Health/Check" => {
+                    unary_rpc!(
+                        req,
+                        grpc_parity_rpcs::GrpcHealthCheckRequest,
+                        grpc_parity_rpcs::GrpcHealthCheckResponse,
+                        move |_r: Request<grpc_parity_rpcs::GrpcHealthCheckRequest>| {
+                            let svc = svc_clone.clone();
+                            async move {
+                                let status = if svc.draining.load(Ordering::Relaxed) {
+                                    2 // NOT_SERVING
+                                } else {
+                                    1 // SERVING
+                                };
+                                Ok(Response::new(grpc_parity_rpcs::GrpcHealthCheckResponse {
+                                    status,
+                                }))
+                            }
                         }
                     )
                 }

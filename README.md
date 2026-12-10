@@ -17,9 +17,9 @@
 
 Existing Temporal workers connect by changing one address string, with no external database or search cluster to deploy:
 
-* [Durable AI Agents & Tool Loops](./docs/quickstart.md#fork-a-running-workflow)
-* [Workflows-as-Code](./docs/quickstart.md#run-your-first-workflow)
-* [Live Workflow Forking (`fork(N)` & Best-of-N)](./docs/quickstart.md#fork-a-running-workflow)
+* [Durable AI Agents & Tool Loops](./docs/quickstart.md#3-fork-a-running-workflow)
+* [Workflows-as-Code](./docs/quickstart.md#2-run-your-first-workflow)
+* [Live Workflow Forking (`fork(N)` & Best-of-N)](./docs/quickstart.md#3-fork-a-running-workflow)
 * [Timers, Retries, & Cron Schedules](https://tryflux.dev/docs#schedules-and-recovery)
 * [Large Context State (up to 64 MiB)](https://tryflux.dev/docs#cas-and-e2ee)
 
@@ -59,7 +59,14 @@ docker run --rm -p 7233:7233 -p 9090:9090 public.ecr.aws/q2q3q6n9/fluxd:latest
 
 ### Prebuilt binaries (macOS & Linux)
 
-Download standalone `fluxd` archives (`aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`) and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/flux-systems-dev/flux/releases/latest).
+Download standalone `fluxd` archives (`aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`) and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/flux-systems-dev/flux/releases/latest):
+
+```bash
+# Example (macOS Apple Silicon; replace target for Linux x86_64 / arm64 or macOS Intel):
+curl -fsSL https://github.com/flux-systems-dev/flux/releases/latest/download/fluxd-v0.1.0-aarch64-apple-darwin.tar.gz \
+  | tar -xz --strip-components=1
+./fluxd dev
+```
 
 ### Build from source
 

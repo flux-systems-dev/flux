@@ -426,7 +426,7 @@ async fn bench_6_temporal_grpc_15_step_agent_loop() {
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let incoming = TcpIncoming::from_listener(listener, true, None).unwrap();
+    let incoming = TcpIncoming::from(listener).with_nodelay(Some(true));
     let svc = TemporalWorkflowServiceServer::new(handle);
     let server_task = tokio::spawn(async move {
         Server::builder()

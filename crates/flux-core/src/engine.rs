@@ -456,6 +456,7 @@ pub struct ExecutionSlot {
     pub workflow_type_hash: u64,
     pub dag_head_chunk_idx: u32,
     pub next_step_seq: u32,
+    pub billable_step_count: u32,
     pub pending_activity_id: u32,
     pub pending_activity_type_hash: u32,
     pub activity_attempt: u32,
@@ -509,6 +510,7 @@ impl ExecutionSlot {
             workflow_type_hash,
             dag_head_chunk_idx,
             next_step_seq,
+            billable_step_count: 0,
             pending_activity_id: 0,
             pending_activity_type_hash: 0,
             activity_attempt: 0,
@@ -544,6 +546,18 @@ impl ExecutionSlot {
             batch_has_step: false,
             act_tq_dirty: false,
         }
+    }
+
+    /// Allocate the next monotonic step sequence and increment `billable_step_count` iff
+    /// `kind.is_billable_step()`.
+    #[inline]
+    pub fn alloc_step_seq(&mut self, kind: FusedStepKind) -> u32 {
+        let seq = self.next_step_seq;
+        self.next_step_seq = seq + 1;
+        if kind.is_billable_step() {
+            self.billable_step_count = self.billable_step_count.saturating_add(1);
+        }
+        seq
     }
 
     #[inline]
@@ -859,6 +873,7 @@ pub struct ArchivedTerminalSummary {
     pub closed_at_ms: u64,
     pub wft_started_ms: u64,
     pub last_step_seq: u32,
+    pub billable_step_count: u32,
     pub inline_len: u16,
     pub status_raw: u8,
     pub is_cas_ticket: bool,
@@ -902,6 +917,7 @@ impl ArchivedTerminalSummary {
             closed_at_ms,
             wft_started_ms,
             last_step_seq: slot.next_step_seq.saturating_sub(1),
+            billable_step_count: slot.billable_step_count,
             inline_len,
             status_raw: slot.status as u8,
             is_cas_ticket,
@@ -1229,6 +1245,7 @@ impl ArchivedTerminalTable {
         false
     }
 
+    #[allow(dead_code)]
     #[inline]
     fn clear_all(&mut self) {
         if self.cap > 0 && (self.occupied > 0 || self.tombstones > 0) {
@@ -1276,6 +1293,7 @@ impl TermLruState {
         })
     }
 
+    #[allow(dead_code)]
     #[inline]
     fn clear_links_only(&mut self) {
         unsafe {
@@ -1288,6 +1306,7 @@ impl TermLruState {
         self.count = 0;
     }
 
+    #[allow(dead_code)]
     #[inline]
     fn clear_all(&mut self) {
         self.clear_links_only();
@@ -1550,7 +1569,7 @@ impl Default for ShardConfig {
             replica_id: 0,
             cluster_size: 1,
             initial_role: ReplicaRole::Leader,
-            arena_bytes: 256 * 1024 * 1024, // 256 MiB static arena per core
+            arena_bytes: 0, // Auto-sized to exact slab demand rounded up to 2 MiB hugepage boundary
             wal_segment_bytes: 32 * 1024 * 1024,
             cas_arena_bytes: 64 * 1024 * 1024,
             cold_segment_bytes: 16 * 1024 * 1024,
@@ -1634,11 +1653,15 @@ pub struct ShardCore {
     ckpt_skipped_term_slots: Vec<u32>,
     last_public_tick_wft_len: usize,
     wal_cas_pins: VecDeque<(u64, CasTicket)>,
+    #[allow(dead_code)]
     staged_repl_cas_pins: Vec<(u64, CasTicket)>,
+    #[allow(dead_code)]
     reclaimed_cas_attestations: Vec<(u64, CasTicket)>,
+    #[allow(dead_code)]
     reclaimed_cas_cursor: usize,
     pending_cas_repl: Vec<(CasTicket, Vec<u8>)>,
     pending_pre_repl: Vec<ReplicationMsg>,
+    #[allow(dead_code)]
     last_catchup_served: [(u64, u64); 3],
     applied_app_meta: Vec<(u64, Vec<u8>)>,
     app_meta_history: Vec<(u64, Vec<u8>)>,
@@ -1789,14 +1812,28 @@ impl ShardCore {
             _ => 0u8,
         };
 
-        let min_arena_bytes = (8 * 1024 * 1024usize)
-            .saturating_add((cfg.max_dag_chunks as usize).saturating_mul(64))
-            .saturating_add((cfg.max_hot_steps as usize).saturating_mul(384))
-            .saturating_add((cfg.max_timers as usize).saturating_mul(64))
+        let max_dl = cfg.max_timers.clamp(2048, 32_768) as usize;
+        let index_slots = (cfg.max_hot_executions as usize)
+            .saturating_mul(2)
+            .max(64)
+            .next_power_of_two();
+        let min_arena_bytes = (4 * 1024 * 1024usize)
+            .saturating_add((cfg.max_dag_chunks as usize).saturating_mul(136))
+            .saturating_add(
+                (cfg.max_hot_steps as usize)
+                    .saturating_mul(std::mem::size_of::<HotStepEntry>().saturating_add(24)),
+            )
+            .saturating_add((cfg.max_timers as usize).saturating_mul(88))
+            .saturating_add(
+                max_dl.saturating_mul(
+                    std::mem::size_of::<ActivityDeadlineSlot>().saturating_add(16),
+                ),
+            )
             .saturating_add(
                 (cfg.max_hot_executions as usize)
-                    .saturating_mul(std::mem::size_of::<ExecutionSlot>().saturating_add(128)),
-            );
+                    .saturating_mul(std::mem::size_of::<ExecutionSlot>().saturating_add(96)),
+            )
+            .saturating_add(index_slots.saturating_mul(64));
         let eff_arena_bytes = cfg
             .arena_bytes
             .max(min_arena_bytes)
@@ -1956,10 +1993,10 @@ impl ShardCore {
             ));
         }
 
-        // Scan `.flux.cas` physical tail so legacy tickets (`start_sector == 0`) never get overwritten,
-        // and validate all replayed CAS entries against on-disk bytes (`claude 5.1`)!
+        // Scan `.flux.cas` physical tail so legacy tickets (`start_sector == 0`) never get overwritten.
+        // Skip synchronous full-CAS BLAKE3 scan on boot: `CasIndexEntry::verified_on_disk` stays
+        // `false` until lazily verified on read (`get_blob_into`) or dedup (`put_blob_tracked_with_gc`).
         cas.scan_occupied_tail(driver, &mut pool)?;
-        let _ = cas.validate_recovered_index(driver, &mut pool)?;
         if cfg.cluster_size > 1 {
             wal_cas_pins.retain(|&(_, t)| cas.contains_ticket(&t));
         }
@@ -2661,6 +2698,16 @@ impl ShardCore {
         self.term_lru.get_archived(key)
     }
 
+    #[inline]
+    pub fn arena_capacity_bytes(&self) -> usize {
+        self._arena.capacity()
+    }
+
+    #[inline]
+    pub fn arena_used_bytes(&self) -> usize {
+        self._arena.used_bytes()
+    }
+
     pub fn for_each_archived_terminal<F: FnMut(&ArchivedTerminalSummary)>(&self, mut f: F) {
         if self.term_lru.archived.cap == 0 || self.term_lru.archived.occupied == 0 {
             return;
@@ -3066,6 +3113,7 @@ impl ShardCore {
         self.wal_cas_pins.push_back((lsn, ticket));
     }
 
+    #[allow(dead_code)]
     #[inline]
     fn record_reclaimed_cas_attestation(&mut self, term: u64, ticket: CasTicket) {
         if self.is_attested_reclaimed_cas(term, &ticket) {
@@ -3081,6 +3129,7 @@ impl ShardCore {
         }
     }
 
+    #[allow(dead_code)]
     #[inline]
     fn is_attested_reclaimed_cas(&self, term: u64, ticket: &CasTicket) -> bool {
         self.reclaimed_cas_attestations
@@ -3088,6 +3137,7 @@ impl ShardCore {
             .any(|(t_term, t)| *t_term == term && t == ticket)
     }
 
+    #[allow(dead_code)]
     #[inline]
     fn clear_reclaimed_cas_attestations(&mut self) {
         self.reclaimed_cas_attestations.clear();
@@ -3188,6 +3238,7 @@ impl ShardCore {
                 closed_at_ms,
                 wft_started_ms,
                 last_step_seq: slot.next_step_seq.saturating_sub(1),
+                billable_step_count: slot.billable_step_count,
                 inline_len,
                 status_raw: slot.status as u8,
                 is_cas_ticket,
@@ -4764,7 +4815,7 @@ impl ShardCore {
             (arch.payload_slice(), false, u8::from(arch.payload_evicted))
         };
         let body_len = body_slice.len().min(256);
-        let mut abuf = [0u8; 81 + 256];
+        let mut abuf = [0u8; 81 + 256 + 4];
         abuf[0..4].copy_from_slice(&arch.key.namespace_id.to_le_bytes());
         abuf[4..20].copy_from_slice(&arch.key.root_exec_id.to_le_bytes());
         abuf[20..24].copy_from_slice(&arch.key.branch_id.to_le_bytes());
@@ -4776,10 +4827,12 @@ impl ShardCore {
         abuf[64..68].copy_from_slice(&arch.last_step_seq.to_le_bytes());
         abuf[68] = arch.status_raw;
         abuf[69] = evicted_flag;
-        abuf[70] = 0;
+        abuf[70] = 1; // v1 trailer: trailing 4-byte `billable_step_count` after body
         abuf[71..79].copy_from_slice(&arch.wft_started_ms.to_le_bytes());
         abuf[79..81].copy_from_slice(&(body_len as u16).to_le_bytes());
         abuf[81..81 + body_len].copy_from_slice(&body_slice[..body_len]);
+        abuf[81 + body_len..85 + body_len]
+            .copy_from_slice(&arch.billable_step_count.to_le_bytes());
         let aflags = if has_cas { REC_FLAG_HAS_CAS_TICKET } else { 0 };
         let pin_lsn = self.wal.next_lsn();
         self.append_checkpoint_raw_record(
@@ -4787,7 +4840,7 @@ impl ShardCore {
             WAL_REC_ARCHIVED_TERMINAL,
             aflags,
             0,
-            &abuf[..81 + body_len],
+            &abuf[..85 + body_len],
         )?;
         if record_cas_pins {
             if let Some(t) = live_cas {
@@ -5628,7 +5681,8 @@ impl ShardCore {
             .append_step(root_chunk, step_entry)
             .ok_or_else(|| io::Error::new(io::ErrorKind::OutOfMemory, "hot step slab full"))?;
 
-        let slot = ExecutionSlot::new_ready(key, workflow_type_hash, root_chunk, 1, now_ms, lsn);
+        let mut slot = ExecutionSlot::new_ready(key, workflow_type_hash, root_chunk, 1, now_ms, lsn);
+        slot.billable_step_count = u32::from(FusedStepKind::WorkflowStarted.is_billable_step());
         let slot_idx = self
             .executions
             .insert(slot)
@@ -6200,8 +6254,7 @@ impl ShardCore {
                     let (att, th, dl, ws) = slot.remove_pending_activity_full(activity_id);
                     let no_more = !slot.has_unleased_activity();
                     let was_q = slot.in_act_ready_queue;
-                    let s = slot.next_step_seq;
-                    slot.next_step_seq = s + 1;
+                    let s = slot.alloc_step_seq(FusedStepKind::ActivityCanceled);
                     slot.status = ExecutionStatus::WorkflowTurnReady;
                     (true, att, th, dl, ws, no_more, was_q, slot.dag_head_chunk_idx, s)
                 }
@@ -6641,8 +6694,7 @@ impl ShardCore {
             };
             slot.last_active_ms = now_ms;
             slot.pending_commit_lsn = lsn;
-            let seq = slot.next_step_seq;
-            slot.next_step_seq = seq + 1;
+            let seq = slot.alloc_step_seq(FusedStepKind::ActivityScheduled);
             (
                 old,
                 slot.dag_head_chunk_idx,
@@ -7537,8 +7589,7 @@ impl ShardCore {
             };
             slot.last_active_ms = now_ms;
             slot.pending_commit_lsn = lsn;
-            let seq = slot.next_step_seq;
-            slot.next_step_seq = seq + 1;
+            let seq = slot.alloc_step_seq(FusedStepKind::ActivityCompleted);
             (
                 act_th,
                 dl,
@@ -7912,8 +7963,7 @@ impl ShardCore {
             };
             slot.last_active_ms = now_ms;
             slot.pending_commit_lsn = lsn;
-            let seq = slot.next_step_seq;
-            slot.next_step_seq = seq + 1;
+            let seq = slot.alloc_step_seq(FusedStepKind::ActivityFailed);
             (
                 act_th,
                 dl,
@@ -8039,8 +8089,7 @@ impl ShardCore {
             };
             slot.last_active_ms = now_ms;
             slot.pending_commit_lsn = lsn;
-            let seq = slot.next_step_seq;
-            slot.next_step_seq = seq + 1;
+            let seq = slot.alloc_step_seq(FusedStepKind::ActivityTimedOut);
             (
                 act_th,
                 dl,
@@ -8211,8 +8260,7 @@ impl ShardCore {
             slot.last_completed_wft_started_ms = wft_started_ms;
             slot.last_active_ms = now_ms;
             slot.pending_commit_lsn = req_lsn;
-            let seq = slot.next_step_seq;
-            slot.next_step_seq = seq + 1;
+            let seq = slot.alloc_step_seq(FusedStepKind::ActivityCancelRequested);
 
             let c = slot.extra_act_count as usize;
             let mut imm_cancel = false;
@@ -8284,8 +8332,7 @@ impl ShardCore {
             let (att, th, dl, ws) = slot.remove_pending_activity_full(activity_id);
             let no_more = !slot.has_unleased_activity();
             let was_q = slot.in_act_ready_queue;
-            let s = slot.next_step_seq;
-            slot.next_step_seq = s + 1;
+            let s = slot.alloc_step_seq(FusedStepKind::ActivityCanceled);
             slot.status = ExecutionStatus::WorkflowTurnReady;
             (att, th, dl, ws, no_more, was_q, s)
         };
@@ -8417,8 +8464,7 @@ impl ShardCore {
             };
             slot.last_active_ms = now_ms;
             slot.pending_commit_lsn = lsn;
-            let seq = slot.next_step_seq;
-            slot.next_step_seq = seq + 1;
+            let seq = slot.alloc_step_seq(FusedStepKind::ActivityCanceled);
             (
                 act_th,
                 dl,
@@ -8551,8 +8597,7 @@ impl ShardCore {
             };
             slot.last_active_ms = now_ms;
             slot.pending_commit_lsn = lsn;
-            let seq = slot.next_step_seq;
-            slot.next_step_seq = seq + 1;
+            let seq = slot.alloc_step_seq(step_kind);
             (old, slot.dag_head_chunk_idx, seq, req_wf, cd)
         };
         let _ = self.timers.cancel(old_lease);
@@ -8649,8 +8694,7 @@ impl ShardCore {
             };
             slot.last_active_ms = now_ms;
             slot.pending_commit_lsn = lsn;
-            let seq = slot.next_step_seq;
-            slot.next_step_seq = seq + 1;
+            let seq = slot.alloc_step_seq(step_kind);
             (slot.dag_head_chunk_idx, seq, wn)
         };
         let entry = HotStepEntry::from_payload(step_seq, step_kind, seq_id, payload, cas_ticket)
@@ -8738,8 +8782,7 @@ impl ShardCore {
             };
             slot.last_active_ms = now_ms;
             slot.pending_commit_lsn = lsn;
-            let seq = slot.next_step_seq;
-            slot.next_step_seq = seq + 1;
+            let seq = slot.alloc_step_seq(FusedStepKind::WorkflowSignaled);
             (slot.dag_head_chunk_idx, seq, wake_now)
         };
 
@@ -8862,8 +8905,7 @@ impl ShardCore {
             };
             slot.last_active_ms = now_ms;
             slot.pending_commit_lsn = lsn;
-            let seq = slot.next_step_seq;
-            slot.next_step_seq = seq + 1;
+            let seq = slot.alloc_step_seq(FusedStepKind::TimerStarted);
             (old, slot.dag_head_chunk_idx, seq, wake_wf, cd)
         };
         let _ = self.timers.cancel(old_lease_timer);
@@ -8982,8 +9024,7 @@ impl ShardCore {
             };
             slot.last_active_ms = now_ms;
             slot.pending_commit_lsn = lsn;
-            let seq = slot.next_step_seq;
-            slot.next_step_seq = seq + 1;
+            let seq = slot.alloc_step_seq(FusedStepKind::TimerCanceled);
             (old_lease, sleep_t, slot.dag_head_chunk_idx, seq, wake_wf, cd)
         };
         let _ = self.timers.cancel(old_lease_timer);
@@ -9064,8 +9105,7 @@ impl ShardCore {
             slot.last_completed_wft_started_ms = wft_started_ms;
             slot.last_active_ms = now_ms;
             slot.pending_commit_lsn = lsn;
-            let seq = slot.next_step_seq;
-            slot.next_step_seq = seq + 1;
+            let seq = slot.alloc_step_seq(FusedStepKind::WorkflowTaskEmpty);
             let (req_wf, cd) = if slot.status.is_terminal() || slot.status == ExecutionStatus::Pruned {
                 (false, false)
             } else if slot.dirty_wft_wakeup {
@@ -9279,8 +9319,7 @@ impl ShardCore {
             slot.status = ExecutionStatus::Terminated;
             slot.last_active_ms = now_ms;
             slot.pending_commit_lsn = lsn;
-            let seq = slot.next_step_seq;
-            slot.next_step_seq = seq + 1;
+            let seq = slot.alloc_step_seq(FusedStepKind::WorkflowTerminated);
             (
                 old,
                 ats,
@@ -9400,8 +9439,7 @@ impl ShardCore {
             slot.status = ExecutionStatus::TimedOut;
             slot.last_active_ms = now_ms;
             slot.pending_commit_lsn = lsn;
-            let seq = slot.next_step_seq;
-            slot.next_step_seq = seq + 1;
+            let seq = slot.alloc_step_seq(FusedStepKind::WorkflowTimedOut);
             (
                 old,
                 ats,
@@ -9559,8 +9597,7 @@ impl ShardCore {
             };
             slot.last_active_ms = now_ms;
             slot.pending_commit_lsn = lsn;
-            let seq = slot.next_step_seq;
-            slot.next_step_seq = seq + 1;
+            let seq = slot.alloc_step_seq(step_kind);
             (old, slot.dag_head_chunk_idx, seq, req_wf, cd)
         };
         let _ = self.timers.cancel(old_lease);
@@ -9659,8 +9696,7 @@ impl ShardCore {
             };
             slot.last_active_ms = now_ms;
             slot.pending_commit_lsn = lsn;
-            let seq = slot.next_step_seq;
-            slot.next_step_seq = seq + 1;
+            let seq = slot.alloc_step_seq(FusedStepKind::WorkflowCancelRequested);
             (slot.dag_head_chunk_idx, seq, wake_now)
         };
 
@@ -9774,8 +9810,7 @@ impl ShardCore {
             slot.status = term_status;
             slot.last_active_ms = now_ms;
             slot.pending_commit_lsn = lsn;
-            let seq = slot.next_step_seq;
-            slot.next_step_seq = seq + 1;
+            let seq = slot.alloc_step_seq(step_kind);
             (
                 old,
                 ats,
@@ -10181,6 +10216,7 @@ impl ShardCore {
                 now_ms,
                 lsn,
             );
+            child_slot.billable_step_count = parent_snapshot.billable_step_count;
             child_slot.wf_tq_hash = parent_snapshot.wf_tq_hash;
             if act_cnt > 0 {
                 child_slot.act_tq_hash = parent_snapshot.act_tq_hash;
@@ -10638,6 +10674,8 @@ impl ShardCore {
                 .copy_from_slice(&slot.user_timer_handles[i].generation.to_le_bytes());
             pos += 12;
         }
+        out[pos..pos + 4].copy_from_slice(&slot.billable_step_count.to_le_bytes());
+        pos += 4;
         pos
     }
 
@@ -10698,6 +10736,10 @@ impl ShardCore {
                     },
                 );
                 pos += 12;
+            }
+            if pos + 4 <= snap.len() {
+                slot.billable_step_count =
+                    u32::from_le_bytes(snap[pos..pos + 4].try_into().unwrap());
             }
         }
         if pending_aid > 0 {
@@ -11382,8 +11424,7 @@ impl ShardCore {
                         let slot = self.executions.get_mut(eff_slot_idx).unwrap();
                         let _ = slot.remove_user_timer(ft.aux_id);
                         let c = slot.dag_head_chunk_idx;
-                        let s = slot.next_step_seq;
-                        slot.next_step_seq = s + 1;
+                        let s = slot.alloc_step_seq(FusedStepKind::TimerFired);
                         let wake_now = if slot.status.is_terminal()
                             || slot.status == ExecutionStatus::Pruned
                         {
@@ -11442,6 +11483,22 @@ impl ShardCore {
         !self.pending_cas_repl.is_empty()
     }
 
+    #[inline]
+    fn pin_external_cas_ticket(&mut self, ticket: CasTicket) {
+        let pin_lsn = self.wal.local_durable_lsn().unwrap_or(0);
+        if let Some(pos) = self.external_cas_pins.iter().position(|&(_, t)| t == ticket) {
+            if pos + 1 != self.external_cas_pins.len() {
+                let entry = self.external_cas_pins.remove(pos);
+                self.external_cas_pins.push(entry);
+            }
+        } else {
+            if self.external_cas_pins.len() >= 2048 {
+                let _ = self.external_cas_pins.remove(0);
+            }
+            self.external_cas_pins.push((pin_lsn, ticket));
+        }
+    }
+
     /// Verify and pin an edge-archived history `CasTicket` in `external_cas_pins` (bounded LRU of
     /// 2,048 entries) so `ShardCore` boot, `CatchUpRequest`, and Pass 0/1 CAS GC preserve closed
     /// workflow full histories across failovers and reboots.
@@ -11457,18 +11514,19 @@ impl ShardCore {
         {
             return false;
         }
-        let pin_lsn = self.wal.local_durable_lsn().unwrap_or(0);
-        if let Some(pos) = self.external_cas_pins.iter().position(|&(_, t)| t == ticket) {
-            if pos + 1 != self.external_cas_pins.len() {
-                let entry = self.external_cas_pins.remove(pos);
-                self.external_cas_pins.push(entry);
-            }
-        } else {
-            if self.external_cas_pins.len() >= 2048 {
-                let _ = self.external_cas_pins.remove(0);
-            }
-            self.external_cas_pins.push((pin_lsn, ticket));
+        self.pin_external_cas_ticket(ticket);
+        true
+    }
+
+    /// Lazily register and pin an edge-archived history `CasTicket` in `external_cas_pins`
+    /// (bounded LRU of 2,048 entries) WITHOUT synchronous boot-time disk reads (`verified_on_disk = false`).
+    ///
+    /// Integrity is verified lazily on read (`get_blob_into`) and dedup (`put_blob_tracked_with_gc`).
+    pub fn register_archived_history_cas_ticket_lazy(&mut self, ticket: &CasTicket) -> bool {
+        if !self.cas.register_recovered_ticket_lazy(ticket) {
+            return false;
         }
+        self.pin_external_cas_ticket(*ticket);
         true
     }
 
@@ -11871,14 +11929,17 @@ impl ShardCore {
                         .with_ts(rec_ts)
                         .with_lsn(lsn),
                     );
-                    if let Some(slot_idx) = executions.insert(ExecutionSlot::new_ready(
+                    let mut new_slot = ExecutionSlot::new_ready(
                         key,
                         wf_type,
                         root_chunk,
                         1,
                         now_ms.max(rec_ts),
                         lsn,
-                    )) {
+                    );
+                    new_slot.billable_step_count =
+                        u32::from(FusedStepKind::WorkflowStarted.is_billable_step());
+                    if let Some(slot_idx) = executions.insert(new_slot) {
                         let _ = exec_index.insert(key, slot_idx);
                     } else {
                         let _ = dag.release_branch_chain(root_chunk);
@@ -11931,14 +11992,17 @@ impl ShardCore {
                         .with_ts(rec_ts)
                         .with_lsn(lsn),
                     );
-                    if let Some(slot_idx) = executions.insert(ExecutionSlot::new_ready(
+                    let mut new_slot = ExecutionSlot::new_ready(
                         key,
                         wf_type,
                         b_chunk,
                         1,
                         now_ms.max(rec_ts),
                         lsn,
-                    )) {
+                    );
+                    new_slot.billable_step_count =
+                        u32::from(FusedStepKind::WorkflowStarted.is_billable_step());
+                    if let Some(slot_idx) = executions.insert(new_slot) {
                         let _ = exec_index.insert(key, slot_idx);
                     } else {
                         let _ = dag.release_branch_chain(b_chunk);
@@ -11985,8 +12049,7 @@ impl ShardCore {
                         .map(|x| x.min((NO_DL_SLOT - 1) as u32) as u16)
                         .unwrap_or(NO_DL_SLOT);
                     let slot = executions.get_mut(slot_idx).unwrap();
-                    let seq = slot.next_step_seq;
-                    slot.next_step_seq = seq + 1;
+                    let seq = slot.alloc_step_seq(FusedStepKind::ActivityScheduled);
                     slot.push_pending_activity_full(act_id, act_type, TimerHandle::NONE, dl_idx);
                     if same_turn_bit == 0 || slot.status != ExecutionStatus::WorkflowTurnReady {
                         slot.status = ExecutionStatus::WaitingActivity;
@@ -12176,8 +12239,7 @@ impl ShardCore {
                 let was_started_flag = (frame_hdr.flags & REC_FLAG_ACT_WAS_STARTED) != 0;
                 if let Some(slot_idx) = find_idx(&key, executions, exec_index) {
                     let slot = executions.get_mut(slot_idx).unwrap();
-                    let seq = slot.next_step_seq;
-                    slot.next_step_seq = seq + 1;
+                    let seq = slot.alloc_step_seq(step_kind);
                     let (removed_att, _, dl_idx, _) = slot.remove_pending_activity_full(act_id);
                     if dl_idx != NO_DL_SLOT {
                         let _ = act_deadlines.remove(dl_idx as u32);
@@ -12229,8 +12291,7 @@ impl ShardCore {
                 };
                 if let Some(slot_idx) = find_idx(&key, executions, exec_index) {
                     let slot = executions.get_mut(slot_idx).unwrap();
-                    let seq = slot.next_step_seq;
-                    slot.next_step_seq = seq + 1;
+                    let seq = slot.alloc_step_seq(FusedStepKind::ActivityCancelRequested);
                     let c = slot.extra_act_count as usize;
                     for i in 0..c {
                         if slot.extra_act_ids[i] == act_id {
@@ -12342,8 +12403,7 @@ impl ShardCore {
                 };
                 if let Some(slot_idx) = find_idx(&key, executions, exec_index) {
                     let slot = executions.get_mut(slot_idx).unwrap();
-                    let seq = slot.next_step_seq;
-                    slot.next_step_seq = seq + 1;
+                    let seq = slot.alloc_step_seq(step_k);
                     if !slot.status.is_terminal() && slot.status != ExecutionStatus::Pruned {
                         if is_turn_cmd {
                             if same_turn_bit == 0
@@ -12389,8 +12449,7 @@ impl ShardCore {
                 };
                 if let Some(slot_idx) = find_idx(&key, executions, exec_index) {
                     let slot = executions.get_mut(slot_idx).unwrap();
-                    let seq = slot.next_step_seq;
-                    slot.next_step_seq = seq + 1;
+                    let seq = slot.alloc_step_seq(FusedStepKind::WorkflowSignaled);
                     if !slot.status.is_terminal() && slot.status != ExecutionStatus::Pruned {
                         slot.status = ExecutionStatus::WorkflowTurnReady;
                     }
@@ -12428,8 +12487,7 @@ impl ShardCore {
                 };
                 if let Some(slot_idx) = find_idx(&key, executions, exec_index) {
                     let slot = executions.get_mut(slot_idx).unwrap();
-                    let seq = slot.next_step_seq;
-                    slot.next_step_seq = seq + 1;
+                    let seq = slot.alloc_step_seq(FusedStepKind::WorkflowCancelRequested);
                     if !slot.status.is_terminal() && slot.status != ExecutionStatus::Pruned {
                         slot.status = ExecutionStatus::WorkflowTurnReady;
                     }
@@ -12462,8 +12520,7 @@ impl ShardCore {
                 };
                 if let Some(slot_idx) = find_idx(&key, executions, exec_index) {
                     let slot = executions.get_mut(slot_idx).unwrap();
-                    let seq = slot.next_step_seq;
-                    slot.next_step_seq = seq + 1;
+                    let seq = slot.alloc_step_seq(FusedStepKind::TimerCanceled);
                     let _ = slot.remove_user_timer(timer_id);
                     if same_turn_bit == 0 || slot.status != ExecutionStatus::WorkflowTurnReady {
                         slot.status = ExecutionStatus::WaitingActivity;
@@ -12498,8 +12555,7 @@ impl ShardCore {
                 };
                 if let Some(slot_idx) = find_idx(&key, executions, exec_index) {
                     let slot = executions.get_mut(slot_idx).unwrap();
-                    let seq = slot.next_step_seq;
-                    slot.next_step_seq = seq + 1;
+                    let seq = slot.alloc_step_seq(FusedStepKind::WorkflowTaskEmpty);
                     if !slot.status.is_terminal()
                         && slot.status != ExecutionStatus::Pruned
                         && (same_turn_bit == 0 || slot.status != ExecutionStatus::WorkflowTurnReady)
@@ -12546,8 +12602,7 @@ impl ShardCore {
                 };
                 if let Some(slot_idx) = find_idx(&key, executions, exec_index) {
                     let slot = executions.get_mut(slot_idx).unwrap();
-                    let seq = slot.next_step_seq;
-                    slot.next_step_seq = seq + 1;
+                    let seq = slot.alloc_step_seq(step_k);
                     if !slot.status.is_terminal()
                         && slot.status != ExecutionStatus::Pruned
                         && (same_turn_bit == 0 || slot.status != ExecutionStatus::WorkflowTurnReady)
@@ -12620,8 +12675,7 @@ impl ShardCore {
                             slot.extra_act_dl_idx[k] = NO_DL_SLOT;
                         }
                     }
-                    let seq = slot.next_step_seq;
-                    slot.next_step_seq = seq + 1;
+                    let seq = slot.alloc_step_seq(step_k);
                     slot.extra_act_count = 0;
                     slot.extra_act_ids = SmallBuf::filled(0);
                     slot.extra_act_attempts = SmallBuf::filled(0);
@@ -12813,6 +12867,7 @@ impl ShardCore {
                                 now_ms.max(rec_ts),
                                 lsn,
                             );
+                            c_slot.billable_step_count = p_snap.billable_step_count;
                             c_slot.wf_tq_hash = p_snap.wf_tq_hash;
                             if !child_ready {
                                 c_slot.status = ExecutionStatus::WaitingActivity;
@@ -12929,8 +12984,7 @@ impl ShardCore {
                 };
                 if let Some(slot_idx) = find_idx(&key, executions, exec_index) {
                     let slot = executions.get_mut(slot_idx).unwrap();
-                    let seq = slot.next_step_seq;
-                    slot.next_step_seq = seq + 1;
+                    let seq = slot.alloc_step_seq(FusedStepKind::TimerFired);
                     let _ = slot.remove_user_timer(aux_id);
                     if !slot.status.is_terminal() && slot.status != ExecutionStatus::Pruned {
                         slot.status = ExecutionStatus::WorkflowTurnReady;
@@ -12959,8 +13013,7 @@ impl ShardCore {
                 };
                 if let Some(slot_idx) = find_idx(&key, executions, exec_index) {
                     let slot = executions.get_mut(slot_idx).unwrap();
-                    let seq = slot.next_step_seq;
-                    slot.next_step_seq = seq + 1;
+                    let seq = slot.alloc_step_seq(FusedStepKind::TimerStarted);
                     let _ = slot.upsert_user_timer(timer_id, TimerHandle::NONE);
                     if same_turn_bit == 0 || slot.status != ExecutionStatus::WorkflowTurnReady {
                         slot.status = ExecutionStatus::WaitingActivity;
@@ -13002,6 +13055,14 @@ impl ShardCore {
                 let declared_len =
                     (u16::from_le_bytes(payload[79..81].try_into().unwrap()) as usize).min(256);
                 let avail_len = payload.len().saturating_sub(81).min(declared_len);
+                let billable_step_count =
+                    if payload[70] == 1 && payload.len() >= 81 + avail_len + 4 {
+                        u32::from_le_bytes(
+                            payload[81 + avail_len..85 + avail_len].try_into().unwrap(),
+                        )
+                    } else {
+                        0
+                    };
                 let mut inline_bytes = [0u8; 256];
                 inline_bytes[..avail_len].copy_from_slice(&payload[81..81 + avail_len]);
                 let key = ExecutionKey {
@@ -13019,6 +13080,7 @@ impl ShardCore {
                         closed_at_ms,
                         wft_started_ms,
                         last_step_seq,
+                        billable_step_count,
                         inline_len: avail_len as u16,
                         status_raw,
                         is_cas_ticket: has_cas && avail_len >= 40,

@@ -33,9 +33,9 @@ hdrhistogram = "7.5"
 prost = "0.13"
 prost-types = "0.13"
 bytes = "1"
-tonic = { version = "0.12", features = ["gzip", "prost", "transport", "tls", "tls-roots"] }
-tonic-types = "0.12"
-tonic-build = "0.12"
+tonic = { version = "0.13", features = ["gzip", "prost", "transport", "tls-ring", "tls-native-roots"] }
+tonic-types = "0.13"
+tonic-build = "0.13"
 protox = "0.7"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "signal", "io-util", "fs"] }
 tokio-stream = { version = "0.1", features = ["net", "sync"] }
@@ -54,15 +54,13 @@ tower = { version = "0.5", features = ["limit", "timeout", "util"] }
 tower-http = { version = "0.6", features = ["cors", "limit", "timeout", "set-header"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
-rustls-pemfile = "2"
+rustls-pki-types = { version = "1", features = ["std"] }
 sha2 = "0.10"
 getrandom = "0.2"
 fs2 = "0.4"
 clap = { version = "4.5", features = ["derive", "env"] }
 rusqlite = { version = "0.41", features = ["bundled"] }
-croner = "2"
-chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
-chrono-tz = "0.10"
+jiff = { version = "1", features = ["tzdb-bundle-always"] }
 flate2 = "1"
 
 [profile.release]

@@ -545,8 +545,12 @@ fn ts_to_rfc3339_utc(ts: &ProtoTimestamp) -> Option<String> {
     let ms = (ts.seconds.max(0) as u64)
         .saturating_mul(1_000)
         .saturating_add((ts.nanos.max(0) as u64) / 1_000_000);
-    chrono::DateTime::<chrono::Utc>::from_timestamp_millis(ms as i64)
-        .map(|dt| dt.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+    let ts = jiff::Timestamp::from_millisecond(ms as i64).ok()?;
+    Some(
+        jiff::fmt::temporal::DateTimePrinter::new()
+            .precision(Some(3))
+            .timestamp_to_string(&ts),
+    )
 }
 
 fn status_enum_to_name(code: i32) -> Option<&'static str> {
@@ -1152,59 +1156,73 @@ impl TemporalWorkflowServiceServer {
         };
         let ns = normalize_ns(&inner.namespace);
         let eng = self.resolve_schedule_engine();
-        let items = eng.list(Some(&ns));
-        let mut matched_by_id: HashMap<String, ScheduleItem> = HashMap::new();
-        let mut sortable: Vec<(u64, WorkflowExecutionInfo)> = Vec::new();
-        for it in items {
-            let synth = schedule_item_to_visibility_info(&it);
-            if crate::edge::visibility_filter::evaluate_compiled_visibility_query(
-                &synth,
-                compiled_query.as_ref(),
-            )? {
-                sortable.push((it.created_at_ms, synth));
-                matched_by_id.insert(it.schedule_id.clone(), it);
-            }
-        }
-        sortable.sort_by(|a, b| {
-            b.0.cmp(&a.0).then_with(|| {
-                let wa = a
-                    .1
-                    .execution
-                    .as_ref()
-                    .map(|e| e.workflow_id.as_str())
-                    .unwrap_or("");
-                let wb = b
-                    .1
-                    .execution
-                    .as_ref()
-                    .map(|e| e.workflow_id.as_str())
-                    .unwrap_or("");
-                wa.cmp(wb)
-            })
-        });
-        crate::edge::visibility_filter::apply_order_by(&inner.query, &mut sortable)?;
         let page_sz = if inner.maximum_page_size <= 0 {
             1000usize
         } else {
             (inner.maximum_page_size as usize).min(1000)
         };
-        let total = sortable.len();
-        let slice_end = offset.saturating_add(page_sz).min(total);
-        let page_items: Vec<ScheduleItem> = if offset < total {
-            sortable[offset..slice_end]
-                .iter()
-                .filter_map(|(_, info)| {
-                    let sid = info.execution.as_ref()?.workflow_id.as_str();
-                    matched_by_id.remove(sid)
+        let (page_items, next_page_token) = if inner.query.trim().is_empty() {
+            let (items_page, total) = eng
+                .list_page(&ns, offset, page_sz)
+                .map_err(Status::internal)?;
+            let slice_end = offset.saturating_add(items_page.len()).min(total);
+            let token = if slice_end < total {
+                (slice_end as u64).to_le_bytes().to_vec()
+            } else {
+                Vec::new()
+            };
+            (items_page, token)
+        } else {
+            let items = eng.list(Some(&ns));
+            let mut matched_by_id: HashMap<String, ScheduleItem> = HashMap::new();
+            let mut sortable: Vec<(u64, WorkflowExecutionInfo)> = Vec::new();
+            for it in items {
+                let synth = schedule_item_to_visibility_info(&it);
+                if crate::edge::visibility_filter::evaluate_compiled_visibility_query(
+                    &synth,
+                    compiled_query.as_ref(),
+                )? {
+                    sortable.push((it.created_at_ms, synth));
+                    matched_by_id.insert(it.schedule_id.clone(), it);
+                }
+            }
+            sortable.sort_by(|a, b| {
+                b.0.cmp(&a.0).then_with(|| {
+                    let wa = a
+                        .1
+                        .execution
+                        .as_ref()
+                        .map(|e| e.workflow_id.as_str())
+                        .unwrap_or("");
+                    let wb = b
+                        .1
+                        .execution
+                        .as_ref()
+                        .map(|e| e.workflow_id.as_str())
+                        .unwrap_or("");
+                    wa.cmp(wb)
                 })
-                .collect()
-        } else {
-            Vec::new()
-        };
-        let next_page_token = if slice_end < total {
-            (slice_end as u64).to_le_bytes().to_vec()
-        } else {
-            Vec::new()
+            });
+            crate::edge::visibility_filter::apply_order_by(&inner.query, &mut sortable)?;
+            let total = sortable.len();
+            let slice_end = offset.saturating_add(page_sz).min(total);
+            let items_page: Vec<ScheduleItem> = if offset < total {
+                sortable[offset..slice_end]
+                    .iter()
+                    .filter_map(|(_, info)| {
+                        let sid = info.execution.as_ref()?.workflow_id.as_str();
+                        matched_by_id.remove(sid)
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let token = if slice_end < total {
+                (slice_end as u64).to_le_bytes().to_vec()
+            } else {
+                Vec::new()
+            };
+            (items_page, token)
         };
         // A spec that excludes too much costs a long search to find that out. One request
         // pays for at most one such search, and the outcome is stored with the schedule.
@@ -1345,16 +1363,21 @@ impl TemporalWorkflowServiceServer {
             crate::edge::visibility_filter::compile_visibility_query(&inner.query)?;
         let ns = normalize_ns(&inner.namespace);
         let eng = self.resolve_schedule_engine();
-        let mut count = 0i64;
-        for it in eng.list(Some(&ns)) {
-            let synth = schedule_item_to_visibility_info(&it);
-            if crate::edge::visibility_filter::evaluate_compiled_visibility_query(
-                &synth,
-                compiled_query.as_ref(),
-            )? {
-                count += 1;
+        let count = if inner.query.trim().is_empty() {
+            eng.count_namespace(&ns) as i64
+        } else {
+            let mut matched = 0i64;
+            for it in eng.list(Some(&ns)) {
+                let synth = schedule_item_to_visibility_info(&it);
+                if crate::edge::visibility_filter::evaluate_compiled_visibility_query(
+                    &synth,
+                    compiled_query.as_ref(),
+                )? {
+                    matched += 1;
+                }
             }
-        }
+            matched
+        };
         Ok(Response::new(ws_v1::CountSchedulesResponse {
             count,
             groups: Vec::new(),
@@ -1871,6 +1894,7 @@ impl TemporalWorkflowServiceServer {
         let s = self
             .route_by_ns_workflow_id(&inner.namespace, &ex.workflow_id)
             .clone();
+        let ns_for_bill = inner.namespace.clone();
         if !is_forwarded {
             if let Some(fwd) = self
                 .forward_unary_to_leader(
@@ -1883,6 +1907,7 @@ impl TemporalWorkflowServiceServer {
             {
                 if fwd.is_ok() {
                     charge_guard.commit();
+                    self.telemetry.record_billable_steps(&ns_for_bill, 1);
                 }
                 return fwd.map(Response::new);
             }
@@ -1903,6 +1928,9 @@ impl TemporalWorkflowServiceServer {
             .await
             .map_err(|_| Status::unavailable("request dropped by the shard; retry"))??;
         charge_guard.commit();
+        if !is_forwarded {
+            self.telemetry.record_billable_steps(&ns_for_bill, 1);
+        }
         Ok(Response::new(resp))
     }
 
@@ -2591,6 +2619,7 @@ impl TemporalWorkflowServiceServer {
             {
                 if fwd.is_ok() {
                     charge_guard.commit();
+                    self.telemetry.record_billable_steps(&ns, 2);
                 }
                 return fwd.map(Response::new);
             }
@@ -2708,6 +2737,9 @@ impl TemporalWorkflowServiceServer {
         };
 
         charge_guard.commit();
+        if !is_forwarded {
+            self.telemetry.record_billable_steps(&ns, 2);
+        }
         Ok(Response::new(ws_v1::ExecuteMultiOperationResponse {
             responses: vec![
                 RespItem {
@@ -3531,6 +3563,7 @@ impl TemporalWorkflowServiceServer {
         if s.is_clustered() && !s.is_leader() {
             return Err(Status::unavailable("no active shard leader"));
         }
+        let ns_for_bill = inner.namespace.clone();
         let mut bill_guard = scope.charge_billable_actions_guarded(1)?;
         let (tx, rx) = oneshot::channel();
         s.tx.send(ShardRpcCommand::StartStandaloneActivity {
@@ -3542,6 +3575,7 @@ impl TemporalWorkflowServiceServer {
             .await
             .map_err(|_| Status::unavailable("request dropped by the shard; retry"))??;
         bill_guard.commit();
+        self.telemetry.record_billable_steps(&ns_for_bill, 1);
         Ok(Response::new(resp))
     }
 

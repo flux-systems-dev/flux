@@ -21,7 +21,8 @@ getrandom.workspace = true
 fs2.workspace = true
 rustls.workspace = true
 tokio-rustls.workspace = true
-rustls-pemfile.workspace = true
+rustls-pki-types.workspace = true
+mimalloc = { version = "0.1", default-features = false }
 
 [dev-dependencies]
 serde_json.workspace = true

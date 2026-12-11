@@ -8,12 +8,7 @@ all-features = true
 [advisories]
 version = 2
 yanked = "deny"
-ignore = [
-    # Informational "unmaintained" notices on upstream ecosystem crates (not security vulnerabilities):
-    { id = "RUSTSEC-2025-0134", reason = "rustls-pemfile is a transitive dependency of tonic 0.12; thin wrapper over maintained rustls-pki-types" },
-    { id = "RUSTSEC-2026-0543", reason = "chrono is required by croner for Temporal cron schedule timezone evaluation; no security issue" },
-    { id = "RUSTSEC-2026-0555", reason = "chrono-tz is paired with chrono for IANA timezone schedule evaluation; no security issue" },
-]
+ignore = []
 
 [licenses]
 version = 2

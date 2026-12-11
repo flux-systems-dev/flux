@@ -89,12 +89,30 @@ See [Building & Developing Locally](./docs/local-development.md) for building `f
 * [Follow @tryflux_dev on X](https://x.com/tryflux_dev) for release updates.
 * Email [engineering@tryflux.dev](mailto:engineering@tryflux.dev) for questions or support.
 
+## Repository Layout
+
+* [`crates/`](./crates): Rust workspace (`flux-proto`, `flux-io`, `flux-wal`, `flux-core`, `flux-temporal-edge`, `flux-bench`, `fluxd`).
+* [`ui/`](./ui): React + TypeScript + Tailwind source for the embedded Web Console (`/ui/`). Pre-built assets are embedded in `fluxd`; to rebuild them after editing `ui/`, run:
+
+```bash
+cd ui && npm install && npm run sync-ui
+```
+
+* [`sdk/`](./sdk): Optional `Apache-2.0 OR MIT` client companion packages (`python`, `typescript`, `go`).
+* [`tests/sdk_compat/`](./tests/sdk_compat): `Apache-2.0 OR MIT` compatibility test suites for Java, Ruby, and PHP.
+* [`docs/`](./docs): Quickstart, SDK guides, and local development documentation.
+
+## Telemetry
+
+* **Source builds (`cargo build`):** Outbound telemetry is **disabled by default** (`official-release-telemetry` Cargo feature is off) and makes zero outbound network requests.
+* **Official prebuilt Docker images:** `fluxd dev` reports anonymous aggregate counters only (never workflow IDs, names, payloads, hostnames, or environment variables; see `build_dev_telemetry_payload` in [`crates/fluxd/src/main.rs`](./crates/fluxd/src/main.rs)). Set `FLUX_TELEMETRY=0` or `DO_NOT_TRACK=1` to disable. Production `fluxd` server mode never sends telemetry.
+
 ## Contributing & Local Development
 
 Bug reports, compatibility test cases, and pull requests are welcome. Read [Building & Developing Locally](./docs/local-development.md) to compile `fluxd` and run the workspace test suite.
 
 ## License
 
-* **Server & Core Crates (`crates/*`):** [`BUSL-1.1`](./LICENSE) (free for development, CI/CD, testing, and standalone single-node production up to `16 vCPUs`, converting automatically to `Apache-2.0` after 4 years; managed or embedded commercial orchestration services and multi-node clustering require a commercial license).
+* **Server, Core Crates (`crates/*`) & Web Console (`ui/*`):** [`BUSL-1.1`](./LICENSE) (free for development, CI/CD, testing, and standalone single-node production up to `16 vCPUs`, converting automatically to `Apache-2.0` after 4 years; managed or embedded commercial orchestration services and multi-node clustering require a commercial license).
 * **Client SDKs (`sdk/*`) & Compatibility Suites (`tests/*`):** Dual-licensed under `Apache-2.0 OR MIT` ([`sdk/LICENSE-APACHE`](./sdk/LICENSE-APACHE), [`sdk/LICENSE-MIT`](./sdk/LICENSE-MIT)).
 * **Disclaimers & Third-Party Notices:** Provided `"AS IS"` without warranty or liability; see [`NOTICE`](./NOTICE) and [`THIRD_PARTY_NOTICES.md`](./THIRD_PARTY_NOTICES.md).

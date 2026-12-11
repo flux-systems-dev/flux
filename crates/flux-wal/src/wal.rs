@@ -12,7 +12,7 @@ use crate::sector::{
     FLUX_WAL_MAGIC, SECTOR_FLAG_SEGMENT_SEAL, SECTOR_FLAG_SEGMENT_START,
 };
 use crate::superblock::SuperBlockStore;
-use flux_io::{DmaBufferPool, FileSlot, IoCompletion, IoDriver, SECTOR_SIZE};
+use flux_io::{DmaBufferPool, DmaPage4K, FileSlot, IoCompletion, IoDriver, SECTOR_SIZE};
 use std::io;
 
 pub const WAL_COMPLETION_TAG_MASK: u64 = 0xFFFF_0000_0000_0000;
@@ -222,97 +222,190 @@ impl SegmentedWal {
         let mut mid_log_corruption_hole = None;
 
         const WAL_RECOVERY_READ_TAG: u64 = 0x4652_0001_0000_0000;
+        const WAL_RECOVERY_CHUNK_SECTORS: u64 = 64; // 256 KiB aligned sequential read chunk
+        let chunk_sectors_cap = WAL_RECOVERY_CHUNK_SECTORS.min(max_sectors).max(1) as usize;
+        let mut chunk_pages = vec![DmaPage4K::default(); chunk_sectors_cap];
 
-        for sector_idx in 0..max_sectors {
-            let expected_ud = WAL_RECOVERY_READ_TAG | (sector_idx & 0xFFFF_FFFF);
-            driver.submit_read_sector(
-                segment_file,
-                sector_idx * (SECTOR_SIZE as u64),
-                recovery_buf_idx,
-                pool,
-                expected_ud,
-            )?;
-            let cqe =
-                driver.flush_and_reap_tagged(expected_ud, "WAL recovery sector read failed")?;
-            if cqe.result != (SECTOR_SIZE as i32) {
-                return Err(io::Error::other("WAL recovery sector read failed"));
-            }
+        let mut batch_start: u64 = 0;
+        'recovery: while batch_start < max_sectors {
+            let batch_sectors = WAL_RECOVERY_CHUNK_SECTORS.min(max_sectors - batch_start);
+            let batch_bytes = (batch_sectors as usize) * SECTOR_SIZE;
+            // SAFETY: `DmaPage4K` is `#[repr(C, align(4096))]` wrapping `[u8; SECTOR_SIZE]` with
+            // `size_of::<DmaPage4K>() == SECTOR_SIZE`, and `batch_bytes <= chunk_pages.len() * SECTOR_SIZE`.
+            let chunk_bytes_slice = unsafe {
+                std::slice::from_raw_parts_mut(chunk_pages.as_mut_ptr().cast::<u8>(), batch_bytes)
+            };
+            let batch_ok = driver
+                .read_contiguous_blob(
+                    segment_file,
+                    batch_start * (SECTOR_SIZE as u64),
+                    chunk_bytes_slice,
+                    recovery_buf_idx,
+                    pool,
+                )
+                .is_ok();
 
-            let raw_copy = pool.page(recovery_buf_idx).bytes;
-            match decode_and_verify_chained_sector(
-                &raw_copy,
-                sb_data.cluster_id,
-                sb_data.shard_id,
-                expected_lsn,
-                expected_prev_mac,
-            ) {
-                Ok(hdr) => {
-                    let iter = SectorRecordIter::new(&raw_copy, &hdr).map_err(|_| {
-                        io::Error::new(io::ErrorKind::InvalidData, "corrupt WAL frame bounds")
-                    })?;
-                    for item in iter {
-                        let (frame_hdr, payload) = item.map_err(|_| {
-                            io::Error::new(io::ErrorKind::InvalidData, "corrupt WAL record frame")
-                        })?;
-                        if (frame_hdr.flags & (1 << 2)) == 0 {
-                            max_frame_seq = max_frame_seq.max(frame_hdr.sequence.saturating_add(1));
-                        }
-                        records_replayed += 1;
-                        on_record(driver, pool, hdr.lsn, frame_hdr, payload);
+            for i in 0..(batch_sectors as usize) {
+                let sector_idx = batch_start + (i as u64);
+                let raw_copy: [u8; SECTOR_SIZE] = if batch_ok {
+                    chunk_pages[i].bytes
+                } else {
+                    let expected_ud = WAL_RECOVERY_READ_TAG | (sector_idx & 0xFFFF_FFFF);
+                    driver.submit_read_sector(
+                        segment_file,
+                        sector_idx * (SECTOR_SIZE as u64),
+                        recovery_buf_idx,
+                        pool,
+                        expected_ud,
+                    )?;
+                    let cqe = driver
+                        .flush_and_reap_tagged(expected_ud, "WAL recovery sector read failed")?;
+                    if cqe.result != (SECTOR_SIZE as i32) {
+                        return Err(io::Error::other("WAL recovery sector read failed"));
                     }
-                    expected_prev_mac = hdr.checksum_xxh3;
-                    last_log_term = hdr.consensus_term;
-                    expected_lsn += 1;
-                    valid_sectors += 1;
-                }
-                Err(stop_err) => {
-                    tail_stop_reason = Some(stop_err);
-                    let lookahead_end = (sector_idx + 64).min(max_sectors);
-                    for probe_idx in (sector_idx + 1)..lookahead_end {
-                        let probe_ud = WAL_RECOVERY_READ_TAG | (probe_idx & 0xFFFF_FFFF);
-                        driver.submit_read_sector(
-                            segment_file,
-                            probe_idx * (SECTOR_SIZE as u64),
-                            recovery_buf_idx,
-                            pool,
-                            probe_ud,
-                        )?;
-                        if driver
-                            .flush_and_reap_tagged(probe_ud, "WAL recovery probe read failed")
-                            .is_err()
-                        {
-                            break;
+                    pool.page(recovery_buf_idx).bytes
+                };
+
+                match decode_and_verify_chained_sector(
+                    &raw_copy,
+                    sb_data.cluster_id,
+                    sb_data.shard_id,
+                    expected_lsn,
+                    expected_prev_mac,
+                ) {
+                    Ok(hdr) => {
+                        let iter = SectorRecordIter::new(&raw_copy, &hdr).map_err(|_| {
+                            io::Error::new(io::ErrorKind::InvalidData, "corrupt WAL frame bounds")
+                        })?;
+                        for item in iter {
+                            let (frame_hdr, payload) = item.map_err(|_| {
+                                io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    "corrupt WAL record frame",
+                                )
+                            })?;
+                            if (frame_hdr.flags & (1 << 2)) == 0 {
+                                max_frame_seq =
+                                    max_frame_seq.max(frame_hdr.sequence.saturating_add(1));
+                            }
+                            records_replayed += 1;
+                            on_record(driver, pool, hdr.lsn, frame_hdr, payload);
                         }
-                        let probe_raw = &pool.page(recovery_buf_idx).bytes;
-                        if let Ok(probe_hdr) = decode_and_verify_sector_self(
-                            probe_raw,
-                            sb_data.cluster_id,
-                            sb_data.shard_id,
-                        ) {
-                            if probe_hdr.lsn == sb_data.base_lsn.saturating_add(probe_idx)
-                                && probe_hdr.consensus_term >= last_log_term
-                            {
-                                // An intact sector after the damaged one is normal when sectors
-                                // were still in the write pipeline at the crash or write failure.
-                                // It is damage to acknowledged data only if a later sector attests
-                                // that the damaged one had been durable (or says nothing at all).
-                                let attests_hole_was_durable =
-                                    first_unconfirmed_lsn(probe_hdr.lsn, probe_hdr.flags)
-                                        .is_none_or(|first| first > expected_lsn);
-                                if attests_hole_was_durable {
-                                    mid_log_corruption_hole = Some(MidLogCorruptionHole {
-                                        hole_sector_idx: sector_idx,
-                                        hole_expected_lsn: expected_lsn,
-                                        higher_valid_lsn_found: probe_hdr.lsn,
-                                    });
+                        expected_prev_mac = hdr.checksum_xxh3;
+                        last_log_term = hdr.consensus_term;
+                        expected_lsn += 1;
+                        valid_sectors += 1;
+                    }
+                    Err(stop_err) => {
+                        tail_stop_reason = Some(stop_err);
+                        let lookahead_start = sector_idx + 1;
+                        let lookahead_end = (sector_idx + 64).min(max_sectors);
+                        if lookahead_start < lookahead_end {
+                            let batch_end = batch_start + batch_sectors;
+                            let in_chunk_end = if batch_ok {
+                                lookahead_end.min(batch_end)
+                            } else {
+                                lookahead_start
+                            };
+                            for probe_idx in lookahead_start..in_chunk_end {
+                                let probe_raw =
+                                    &chunk_pages[(probe_idx - batch_start) as usize].bytes;
+                                if let Some(hole) = Self::check_lookahead_probe_sector(
+                                    probe_raw,
+                                    sb_data.cluster_id,
+                                    sb_data.shard_id,
+                                    sb_data.base_lsn,
+                                    sector_idx,
+                                    expected_lsn,
+                                    last_log_term,
+                                    probe_idx,
+                                ) {
+                                    mid_log_corruption_hole = Some(hole);
                                     break;
                                 }
                             }
+                            if mid_log_corruption_hole.is_none() && in_chunk_end < lookahead_end {
+                                let rem_sectors = (lookahead_end - in_chunk_end) as usize;
+                                let rem_bytes = rem_sectors * SECTOR_SIZE;
+                                // SAFETY: `rem_sectors <= 63 <= chunk_pages.len()` and `DmaPage4K`
+                                // is 4096-byte aligned with exact size `SECTOR_SIZE`.
+                                let probe_slice = unsafe {
+                                    std::slice::from_raw_parts_mut(
+                                        chunk_pages.as_mut_ptr().cast::<u8>(),
+                                        rem_bytes,
+                                    )
+                                };
+                                if driver
+                                    .read_contiguous_blob(
+                                        segment_file,
+                                        in_chunk_end * (SECTOR_SIZE as u64),
+                                        probe_slice,
+                                        recovery_buf_idx,
+                                        pool,
+                                    )
+                                    .is_ok()
+                                {
+                                    for (j, page) in
+                                        chunk_pages.iter().enumerate().take(rem_sectors)
+                                    {
+                                        let probe_idx = in_chunk_end + (j as u64);
+                                        if let Some(hole) = Self::check_lookahead_probe_sector(
+                                            &page.bytes,
+                                            sb_data.cluster_id,
+                                            sb_data.shard_id,
+                                            sb_data.base_lsn,
+                                            sector_idx,
+                                            expected_lsn,
+                                            last_log_term,
+                                            probe_idx,
+                                        ) {
+                                            mid_log_corruption_hole = Some(hole);
+                                            break;
+                                        }
+                                    }
+                                } else {
+                                    for probe_idx in in_chunk_end..lookahead_end {
+                                        let probe_ud =
+                                            WAL_RECOVERY_READ_TAG | (probe_idx & 0xFFFF_FFFF);
+                                        driver.submit_read_sector(
+                                            segment_file,
+                                            probe_idx * (SECTOR_SIZE as u64),
+                                            recovery_buf_idx,
+                                            pool,
+                                            probe_ud,
+                                        )?;
+                                        let Ok(cqe) = driver.flush_and_reap_tagged(
+                                            probe_ud,
+                                            "WAL recovery probe read failed",
+                                        ) else {
+                                            break;
+                                        };
+                                        if cqe.result != (SECTOR_SIZE as i32) {
+                                            break;
+                                        }
+                                        let probe_raw = &pool.page(recovery_buf_idx).bytes;
+                                        if let Some(hole) = Self::check_lookahead_probe_sector(
+                                            probe_raw,
+                                            sb_data.cluster_id,
+                                            sb_data.shard_id,
+                                            sb_data.base_lsn,
+                                            sector_idx,
+                                            expected_lsn,
+                                            last_log_term,
+                                            probe_idx,
+                                        ) {
+                                            mid_log_corruption_hole = Some(hole);
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
                         }
+                        break 'recovery;
                     }
-                    break;
                 }
             }
+            batch_start += batch_sectors;
         }
 
         let local_durable_lsn = if valid_sectors > 0 {
@@ -359,6 +452,39 @@ impl SegmentedWal {
         };
 
         Ok((wal, report))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    fn check_lookahead_probe_sector(
+        probe_raw: &[u8; SECTOR_SIZE],
+        cluster_id: u64,
+        shard_id: u32,
+        base_lsn: u64,
+        hole_sector_idx: u64,
+        expected_lsn: u64,
+        last_log_term: u64,
+        probe_idx: u64,
+    ) -> Option<MidLogCorruptionHole> {
+        let probe_hdr = decode_and_verify_sector_self(probe_raw, cluster_id, shard_id).ok()?;
+        if probe_hdr.lsn == base_lsn.saturating_add(probe_idx)
+            && probe_hdr.consensus_term >= last_log_term
+        {
+            // An intact sector after the damaged one is normal when sectors
+            // were still in the write pipeline at the crash or write failure.
+            // It is damage to acknowledged data only if a later sector attests
+            // that the damaged one had been durable (or says nothing at all).
+            let attests_hole_was_durable = first_unconfirmed_lsn(probe_hdr.lsn, probe_hdr.flags)
+                .is_none_or(|first| first > expected_lsn);
+            if attests_hole_was_durable {
+                return Some(MidLogCorruptionHole {
+                    hole_sector_idx,
+                    hole_expected_lsn: expected_lsn,
+                    higher_valid_lsn_found: probe_hdr.lsn,
+                });
+            }
+        }
+        None
     }
 
     #[inline]

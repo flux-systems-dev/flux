@@ -32,17 +32,27 @@ fn seconds(s: i64) -> ProtoDuration {
 }
 
 fn rfc3339(text: &str) -> ProtoTimestamp {
-    let t = chrono::DateTime::parse_from_rfc3339(text).unwrap();
+    let t: jiff::Timestamp = text.parse().unwrap();
     ProtoTimestamp {
-        seconds: t.timestamp(),
+        seconds: t.as_second(),
         nanos: 0,
     }
 }
 
 fn utc_text(t: &ProtoTimestamp) -> String {
-    chrono::DateTime::<chrono::Utc>::from_timestamp(t.seconds, t.nanos as u32)
-        .unwrap()
-        .to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true)
+    let ts = jiff::Timestamp::new(t.seconds, t.nanos).unwrap();
+    let precision = if t.nanos == 0 {
+        0
+    } else if t.nanos % 1_000_000 == 0 {
+        3
+    } else if t.nanos % 1_000 == 0 {
+        6
+    } else {
+        9
+    };
+    jiff::fmt::temporal::DateTimePrinter::new()
+        .precision(Some(precision))
+        .timestamp_to_string(&ts)
 }
 
 /// The probe's valid request: a paused schedule with an action and no times.
@@ -1037,8 +1047,9 @@ fn a_new_schedule_stays_readable_by_the_previous_build() {
 
     // The fields the previous build reads describe the first entry of the spec, in the cron
     // layout that build parses: it keeps firing something sensible during a rolling upgrade.
-    let stored: Value =
-        serde_json::from_slice(&std::fs::read(tdir.0.join(SCHEDULES_FILENAME)).unwrap()).unwrap();
+    assert!(tdir.0.join(crate::schedules::SCHEDULES_DB_FILENAME).exists());
+    let (_, snap_bytes) = engine.export_snapshot_json().unwrap();
+    let stored: Value = serde_json::from_slice(&snap_bytes).unwrap();
     assert_eq!(stored[0]["spec_kind"], "cron");
     assert_eq!(stored[0]["spec_expr"], "0 0 6 1-31 1-12 0-6");
     assert_eq!(stored[0]["timezone"], "Europe/Berlin");
@@ -1121,7 +1132,6 @@ fn the_http_api_keeps_its_single_entry_form() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_due_time_the_spec_does_not_produce_is_not_acted_on() {
-    use chrono::{Datelike, Timelike};
     let tdir = ScopedTestDir::new("sched_parity_stale_due");
     let (_handle, addr, _client) =
         spawn_test_edge(9407, tdir.0.clone(), ShardConfig::default()).await;
@@ -1154,11 +1164,11 @@ async fn a_due_time_the_spec_does_not_produce_is_not_acted_on() {
     let item = engine.get(NS, "friday-13").unwrap();
     assert_eq!(item.total_runs, 0);
     assert!(item.recent_runs.is_empty());
-    let due =
-        chrono::DateTime::<chrono::Utc>::from_timestamp_millis(item.next_run_at_ms.unwrap() as i64)
-            .unwrap();
+    let due = jiff::tz::TimeZone::UTC.to_datetime(
+        jiff::Timestamp::from_millisecond(item.next_run_at_ms.unwrap() as i64).unwrap(),
+    );
     assert_eq!(due.day(), 13);
-    assert_eq!(due.weekday(), chrono::Weekday::Fri);
+    assert_eq!(due.weekday(), jiff::civil::Weekday::Friday);
     assert_eq!((due.hour(), due.minute(), due.second()), (0, 0, 0));
 }
 

@@ -172,6 +172,7 @@ impl FairReadyQueues {
             .unwrap_or(INVALID_SLAB_IDX)
     }
 
+    #[allow(dead_code)]
     pub fn clear(&mut self, links: &mut [(u32, u32)]) {
         links.fill((INVALID_SLAB_IDX, INVALID_SLAB_IDX));
         self.slot_bucket.fill(INVALID_SLAB_IDX);

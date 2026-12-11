@@ -8,7 +8,7 @@
 use crate::temporal_proto::{Memo, Payload, SearchAttributes};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
-use chrono::DateTime;
+use jiff::Timestamp;
 use rusqlite::types::Value as SqlValue;
 use rusqlite::{params, params_from_iter, Connection, OpenFlags, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -95,11 +95,11 @@ pub fn decode_search_attributes_to_map(sa: Option<&SearchAttributes>) -> BTreeMa
 }
 
 /// Strictly parses an RFC 3339 timestamp string (`YYYY-MM-DDTHH:MM:SS[.fff](Z|+HH:MM|-HH:MM)`)
-/// using `chrono::DateTime::parse_from_rfc3339`, honoring timezone offsets and rejecting impossible
+/// using `jiff::Timestamp`, honoring timezone offsets and rejecting impossible
 /// calendar dates such as `2026-02-31`.
 pub fn parse_rfc3339_to_ms(s: &str) -> Option<u64> {
-    let dt = DateTime::parse_from_rfc3339(s.trim()).ok()?;
-    u64::try_from(dt.timestamp_millis()).ok()
+    let ts: Timestamp = s.trim().parse().ok()?;
+    u64::try_from(ts.as_millisecond()).ok()
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -132,6 +132,8 @@ pub struct ExecutionListItem {
     pub branch_id: u32,
     pub total_branches: u32,
     pub step_count: u32,
+    #[serde(default)]
+    pub billable_steps: u32,
     pub start_time_ms: u64,
     pub close_time_ms: Option<u64>,
     pub duration_ms: u64,
@@ -1556,6 +1558,7 @@ fn init_visibility_schema(conn: &Connection) -> rusqlite::Result<()> {
             duration_ms INTEGER NOT NULL DEFAULT 0,
             last_active_ms INTEGER NOT NULL DEFAULT 0,
             waiting_summary TEXT NOT NULL DEFAULT '',
+            billable_steps INTEGER NOT NULL DEFAULT 0,
             PRIMARY KEY (namespace, workflow_id, run_id)
         );
 
@@ -1613,7 +1616,13 @@ fn init_visibility_schema(conn: &Connection) -> rusqlite::Result<()> {
 
         CREATE INDEX IF NOT EXISTS idx_batch_ops_ns_start
             ON batch_operations(namespace, start_time_ms DESC, job_id DESC);",
-    )
+    )?;
+    // Online schema migration for pre-existing `flux.visibility.db` files.
+    let _ = conn.execute(
+        "ALTER TABLE executions ADD COLUMN billable_steps INTEGER NOT NULL DEFAULT 0",
+        [],
+    );
+    Ok(())
 }
 
 fn row_to_execution_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<ExecutionListItem> {
@@ -1638,6 +1647,7 @@ fn row_to_execution_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<ExecutionL
         branch_id: row.get::<_, i64>(10)?.max(0) as u32,
         total_branches: row.get::<_, i64>(11)?.max(0) as u32,
         step_count: row.get::<_, i64>(14)?.max(0) as u32,
+        billable_steps: row.get::<_, i64>(20)?.max(0) as u32,
         start_time_ms: row.get::<_, i64>(16)?.max(0) as u64,
         close_time_ms: close_opt.map(|c| c.max(0) as u64),
         duration_ms: row.get::<_, i64>(17)?.max(0) as u64,
@@ -1651,7 +1661,7 @@ fn row_to_execution_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<ExecutionL
 const SELECT_EXEC_COLS: &str = "e.namespace, e.workflow_id, e.run_id, e.root_workflow_id, e.parent_workflow_id, \
     e.workflow_type, e.task_queue, e.status, e.residency, e.shard_id, e.branch_id, e.total_branches, \
     e.memo_json, e.search_attrs_json, e.history_length, e.close_time_ms, e.start_time_ms, \
-    e.duration_ms, e.last_active_ms, e.waiting_summary";
+    e.duration_ms, e.last_active_ms, e.waiting_summary, e.billable_steps";
 
 fn fetch_existing_item(
     conn: &Connection,
@@ -1662,7 +1672,7 @@ fn fetch_existing_item(
     const FETCH_EXISTING_SQL: &str = "SELECT e.namespace, e.workflow_id, e.run_id, e.root_workflow_id, e.parent_workflow_id, \
         e.workflow_type, e.task_queue, e.status, e.residency, e.shard_id, e.branch_id, e.total_branches, \
         e.memo_json, e.search_attrs_json, e.history_length, e.close_time_ms, e.start_time_ms, \
-        e.duration_ms, e.last_active_ms, e.waiting_summary \
+        e.duration_ms, e.last_active_ms, e.waiting_summary, e.billable_steps \
         FROM executions e WHERE e.namespace = ?1 AND e.workflow_id = ?2 AND e.run_id = ?3";
     let mut stmt = conn.prepare_cached(FETCH_EXISTING_SQL).ok()?;
     stmt.query_row(params![namespace, workflow_id, run_id], row_to_execution_item)
@@ -1779,14 +1789,14 @@ fn write_execution_row(
             parent_namespace, parent_workflow_id, parent_run_id, root_exec_id,
             branch_id, parent_branch_id, total_branches, shard_id, state_transition_count,
             memo_json, search_attrs_json, root_workflow_id, residency, duration_ms,
-            last_active_ms, waiting_summary
+            last_active_ms, waiting_summary, billable_steps
         ) VALUES (
             ?1, ?2, ?3, ?4, ?5, ?6,
             ?7, ?8, ?9, ?10, 0,
             '', ?11, '', ?12,
             ?13, 0, ?14, ?15, ?10,
             ?16, ?17, ?12, ?18, ?19,
-            ?20, ?21
+            ?20, ?21, ?22
         )
         ON CONFLICT(namespace, workflow_id, run_id) DO UPDATE SET
             workflow_type = excluded.workflow_type,
@@ -1808,7 +1818,8 @@ fn write_execution_row(
             residency = excluded.residency,
             duration_ms = excluded.duration_ms,
             last_active_ms = excluded.last_active_ms,
-            waiting_summary = excluded.waiting_summary",
+            waiting_summary = excluded.waiting_summary,
+            billable_steps = excluded.billable_steps",
     )?;
     stmt.execute(params![
         item.namespace,
@@ -1832,6 +1843,7 @@ fn write_execution_row(
         item.duration_ms as i64,
         item.last_active_ms as i64,
         item.waiting_summary,
+        item.billable_steps as i64,
     ])?;
     if rewrite_sa {
         rewrite_search_attr_rows(
@@ -1904,6 +1916,7 @@ fn apply_upsert_in_tx(conn: &Connection, mut item: ExecutionListItem) -> Option<
         }
         item.total_branches = item.total_branches.max(prev.total_branches);
         item.step_count = item.step_count.max(prev.step_count);
+        item.billable_steps = item.billable_steps.max(prev.billable_steps);
         if prev.close_time_ms.is_some()
             && prev.status == item.status
             && !matches!(item.status.as_str(), "Running" | "ColdSleeping" | "Paused")
@@ -1918,6 +1931,7 @@ fn apply_upsert_in_tx(conn: &Connection, mut item: ExecutionListItem) -> Option<
         let changed = prev.status != item.status
             || prev.residency != item.residency
             || prev.step_count != item.step_count
+            || prev.billable_steps != item.billable_steps
             || prev.total_branches != item.total_branches
             || prev.waiting_summary != item.waiting_summary
             || prev.memo != item.memo
@@ -3559,6 +3573,7 @@ mod tests {
             branch_id: 0,
             total_branches: 1,
             step_count: 4,
+            billable_steps: 2,
             start_time_ms: start_ms,
             close_time_ms: (status == "Completed").then_some(start_ms + 250),
             duration_ms: 250,

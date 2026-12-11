@@ -1,0 +1,61 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  :root,
+  .dark,
+  .flux-geist-theme {
+    color-scheme: dark;
+    --background: #0A0A0A;
+    --foreground: #EDEDED;
+    --card: #111111;
+    --card-foreground: #EDEDED;
+    --popover: #111111;
+    --popover-foreground: #EDEDED;
+    --primary: #EDEDED;
+    --primary-foreground: #0A0A0A;
+    --secondary: #1F1F1F;
+    --secondary-foreground: #EDEDED;
+    --muted: #171717;
+    --muted-foreground: #A1A1AA;
+    --faint: #666666;
+    --accent: #1F1F1F;
+    --accent-foreground: #EDEDED;
+    --destructive: #E5484D;
+    --destructive-foreground: #EDEDED;
+    --border: #262626;
+    --input: #262626;
+    --ring: #52A8FF;
+    --radius: 0.5rem;
+  }
+
+  * {
+    border-color: var(--border);
+    scrollbar-width: thin;
+    scrollbar-color: #2E2E2E #0A0A0A;
+  }
+
+  *::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+  }
+
+  *::-webkit-scrollbar-track {
+    background: #0A0A0A;
+  }
+
+  *::-webkit-scrollbar-thumb {
+    background: #2A2A2A;
+    border-radius: 3px;
+  }
+
+  *::-webkit-scrollbar-thumb:hover {
+    background: #3F3F46;
+  }
+}
+
+.tabular-mono {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+  font-variant-numeric: tabular-nums;
+}

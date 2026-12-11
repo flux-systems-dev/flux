@@ -86,6 +86,7 @@ pub struct Blake3CasArena {
     wrap_count: u64,
     reclaimed_sectors: u64,
     saw_nonzero_start_sector: bool,
+    has_legacy_zero_overlap: bool,
 }
 
 impl Blake3CasArena {
@@ -127,6 +128,7 @@ impl Blake3CasArena {
             wrap_count: 0,
             reclaimed_sectors: 0,
             saw_nonzero_start_sector: false,
+            has_legacy_zero_overlap: false,
         })
     }
 
@@ -328,6 +330,7 @@ impl Blake3CasArena {
         self.pinned_bitmap.fill(0);
         self.next_sector = 0;
         self.saw_nonzero_start_sector = false;
+        self.has_legacy_zero_overlap = false;
         self.wrap_count = 0;
     }
 
@@ -597,6 +600,75 @@ impl Blake3CasArena {
         false
     }
 
+    /// Lazily register a recovered or edge-archived `CasTicket` into the in-RAM index and pinned
+    /// sector bitmap WITHOUT performing synchronous disk reads (`verified_on_disk = false`).
+    ///
+    /// Returns `true` if the exact ticket is already indexed or was newly registered without
+    /// conflicting with an already-indexed entry; returns `false` if out of bounds, capacity is
+    /// full, or the sector range / digest is already owned by a different live entry.
+    pub fn register_recovered_ticket_lazy(&mut self, ticket: &CasTicket) -> bool {
+        if self.contains_ticket(ticket) {
+            return true;
+        }
+        let byte_len_u64 = ticket.byte_len as u64;
+        let start_sector = ticket.start_sector as u64;
+        let sectors_needed = byte_len_u64.div_ceil(SECTOR_SIZE as u64).max(1);
+        let Some(end_sector) = start_sector.checked_add(sectors_needed) else {
+            return false;
+        };
+        if end_sector > self.max_sectors || self.index.len() >= self.max_entries {
+            return false;
+        }
+        let hash64 = CasIndexEntry::short_hash(&ticket.blake3_256);
+        if self
+            .index
+            .find(hash64, |e| e.blake3_256 == ticket.blake3_256 && e.byte_len == byte_len_u64)
+            .is_some()
+        {
+            return false;
+        }
+        if !Self::bitmap_range_all_free(
+            &self.pinned_bitmap,
+            start_sector,
+            sectors_needed,
+            self.max_sectors,
+        ) {
+            return false;
+        }
+        if start_sector > 0 {
+            self.saw_nonzero_start_sector = true;
+        }
+        Self::mark_sector_range_in_bitmap(
+            &mut self.pinned_bitmap,
+            start_sector,
+            sectors_needed,
+            self.max_sectors,
+        );
+        if self.wrap_count == 0 {
+            self.next_sector = if end_sector >= self.max_sectors {
+                0
+            } else {
+                self.next_sector.max(end_sector)
+            };
+        }
+        self.physical_bytes_written += sectors_needed * (SECTOR_SIZE as u64);
+        self.index.insert_unique(
+            hash64,
+            CasIndexEntry {
+                blake3_256: ticket.blake3_256,
+                start_sector,
+                byte_len: byte_len_u64,
+                last_repl_term: 0,
+                last_repl_epoch: 0,
+                last_repl_wrap: 0,
+                last_repl_lsn: u64::MAX,
+                verified_on_disk: false,
+            },
+            |e| CasIndexEntry::short_hash(&e.blake3_256),
+        );
+        true
+    }
+
     #[inline]
     pub fn max_entries(&self) -> usize {
         self.max_entries
@@ -689,26 +761,35 @@ impl Blake3CasArena {
             false
         };
 
-        // Always run full `[start_sector .. start_sector + sectors_needed)` overlap eviction for
-        // EVERY modern ticket (including relocated/replayed duplicates — `codex 61` / `claude 5.2`)!
+        // Fast-path O(sectors/64) bitmap probe: skip O(N) `HashTable::retain` completely when zero
+        // bits are set in `[start_sector .. new_end)` (drops boot replay from O(N²) to O(N)!).
         let mut did_wrap_overwrite = false;
         if modern_exact && start_sector + sectors_needed <= self.max_sectors {
             let new_end = start_sector + sectors_needed;
             let mut overwrote_prior = false;
             let mut swept_sectors = 0u64;
-            let max_sec = self.max_sectors;
-            let bm = &mut self.pinned_bitmap;
-            self.index.retain(|e| {
-                let e_secs = e.byte_len.div_ceil(SECTOR_SIZE as u64).max(1);
-                let e_end = e.start_sector + e_secs;
-                let keep = !(e.start_sector < new_end && start_sector < e_end);
-                if !keep {
-                    overwrote_prior = true;
-                    swept_sectors += e_secs;
-                    Self::clear_sector_range_in_bitmap(bm, e.start_sector, e_secs, max_sec);
-                }
-                keep
-            });
+            if self.has_legacy_zero_overlap
+                || !Self::bitmap_range_all_free(
+                    &self.pinned_bitmap,
+                    start_sector,
+                    sectors_needed,
+                    self.max_sectors,
+                )
+            {
+                let max_sec = self.max_sectors;
+                let bm = &mut self.pinned_bitmap;
+                self.index.retain(|e| {
+                    let e_secs = e.byte_len.div_ceil(SECTOR_SIZE as u64).max(1);
+                    let e_end = e.start_sector + e_secs;
+                    let keep = !(e.start_sector < new_end && start_sector < e_end);
+                    if !keep {
+                        overwrote_prior = true;
+                        swept_sectors += e_secs;
+                        Self::clear_sector_range_in_bitmap(bm, e.start_sector, e_secs, max_sec);
+                    }
+                    keep
+                });
+            }
             self.reclaimed_sectors += swept_sectors;
             if relocated || overwrote_prior {
                 did_wrap_overwrite = true;
@@ -744,6 +825,9 @@ impl Blake3CasArena {
         }
         if !had_existing || relocated {
             self.physical_bytes_written += sectors_needed * (SECTOR_SIZE as u64);
+        }
+        if !modern_exact && !self.index.is_empty() {
+            self.has_legacy_zero_overlap = true;
         }
         self.index.insert_unique(
             hash64,
@@ -926,19 +1010,28 @@ impl Blake3CasArena {
             self.saw_nonzero_start_sector = true;
         }
         let new_end = start_sector + sectors_needed;
-        let max_sec = self.max_sectors;
-        let bm = &mut self.pinned_bitmap;
         let mut overlap_swept = 0u64;
-        self.index.retain(|e| {
-            let e_secs = e.byte_len.div_ceil(SECTOR_SIZE as u64).max(1);
-            let e_end = e.start_sector + e_secs;
-            let keep = !(e.start_sector < new_end && start_sector < e_end);
-            if !keep {
-                overlap_swept += e_secs;
-                Self::clear_sector_range_in_bitmap(bm, e.start_sector, e_secs, max_sec);
-            }
-            keep
-        });
+        if self.has_legacy_zero_overlap
+            || !Self::bitmap_range_all_free(
+                &self.pinned_bitmap,
+                start_sector,
+                sectors_needed,
+                self.max_sectors,
+            )
+        {
+            let max_sec = self.max_sectors;
+            let bm = &mut self.pinned_bitmap;
+            self.index.retain(|e| {
+                let e_secs = e.byte_len.div_ceil(SECTOR_SIZE as u64).max(1);
+                let e_end = e.start_sector + e_secs;
+                let keep = !(e.start_sector < new_end && start_sector < e_end);
+                if !keep {
+                    overlap_swept += e_secs;
+                    Self::clear_sector_range_in_bitmap(bm, e.start_sector, e_secs, max_sec);
+                }
+                keep
+            });
+        }
         self.reclaimed_sectors += overlap_swept;
 
         Self::mark_sector_range_in_bitmap(
@@ -1059,17 +1152,26 @@ impl Blake3CasArena {
             self.saw_nonzero_start_sector = true;
         }
         let new_end = start_sector + sectors_needed;
-        let max_sec = self.max_sectors;
-        let bm = &mut self.pinned_bitmap;
-        self.index.retain(|e| {
-            let e_secs = e.byte_len.div_ceil(SECTOR_SIZE as u64).max(1);
-            let e_end = e.start_sector + e_secs;
-            let keep = !(e.start_sector < new_end && start_sector < e_end);
-            if !keep {
-                Self::clear_sector_range_in_bitmap(bm, e.start_sector, e_secs, max_sec);
-            }
-            keep
-        });
+        if self.has_legacy_zero_overlap
+            || !Self::bitmap_range_all_free(
+                &self.pinned_bitmap,
+                start_sector,
+                sectors_needed,
+                self.max_sectors,
+            )
+        {
+            let max_sec = self.max_sectors;
+            let bm = &mut self.pinned_bitmap;
+            self.index.retain(|e| {
+                let e_secs = e.byte_len.div_ceil(SECTOR_SIZE as u64).max(1);
+                let e_end = e.start_sector + e_secs;
+                let keep = !(e.start_sector < new_end && start_sector < e_end);
+                if !keep {
+                    Self::clear_sector_range_in_bitmap(bm, e.start_sector, e_secs, max_sec);
+                }
+                keep
+            });
+        }
         Self::mark_sector_range_in_bitmap(
             &mut self.pinned_bitmap,
             start_sector,
@@ -1216,25 +1318,42 @@ impl Blake3CasArena {
         }
         let mut overwrote_prior = false;
         let mut swept_sectors = 0u64;
-        let max_sec = self.max_sectors;
-        let bm = &mut self.pinned_bitmap;
-        self.index.retain(|e| {
-            let e_secs = e.byte_len.div_ceil(SECTOR_SIZE as u64).max(1);
-            if e.blake3_256 == ticket.blake3_256 && e.byte_len == byte_len_u64 {
-                overwrote_prior = true;
-                swept_sectors += e_secs;
-                Self::clear_sector_range_in_bitmap(bm, e.start_sector, e_secs, max_sec);
-                return false;
-            }
-            let e_end = e.start_sector + e_secs;
-            let keep = !(e.start_sector < new_end && start_sector < e_end);
-            if !keep {
-                overwrote_prior = true;
-                swept_sectors += e_secs;
-                Self::clear_sector_range_in_bitmap(bm, e.start_sector, e_secs, max_sec);
-            }
-            keep
-        });
+        if let Ok(found) = self.index.find_entry(hash64_pre, |e| {
+            e.blake3_256 == ticket.blake3_256 && e.byte_len == byte_len_u64
+        }) {
+            let (old_entry, _) = found.remove();
+            let e_secs = old_entry.byte_len.div_ceil(SECTOR_SIZE as u64).max(1);
+            overwrote_prior = true;
+            swept_sectors += e_secs;
+            Self::clear_sector_range_in_bitmap(
+                &mut self.pinned_bitmap,
+                old_entry.start_sector,
+                e_secs,
+                self.max_sectors,
+            );
+        }
+        if self.has_legacy_zero_overlap
+            || !Self::bitmap_range_all_free(
+                &self.pinned_bitmap,
+                start_sector,
+                sectors_needed,
+                self.max_sectors,
+            )
+        {
+            let max_sec = self.max_sectors;
+            let bm = &mut self.pinned_bitmap;
+            self.index.retain(|e| {
+                let e_secs = e.byte_len.div_ceil(SECTOR_SIZE as u64).max(1);
+                let e_end = e.start_sector + e_secs;
+                let keep = !(e.start_sector < new_end && start_sector < e_end);
+                if !keep {
+                    overwrote_prior = true;
+                    swept_sectors += e_secs;
+                    Self::clear_sector_range_in_bitmap(bm, e.start_sector, e_secs, max_sec);
+                }
+                keep
+            });
+        }
         self.reclaimed_sectors += swept_sectors;
         let wrapped_after_full = had_nonzero_before
             && start_sector < self.next_sector
@@ -1459,6 +1578,12 @@ impl Blake3CasArena {
                     && *blake3::hash(out_buf).as_bytes() == ticket.blake3_256
                 {
                     self.next_sector = self.next_sector.max(cand_sec + sectors_needed);
+                    Self::mark_sector_range_in_bitmap(
+                        &mut self.pinned_bitmap,
+                        cand_sec,
+                        sectors_needed,
+                        self.max_sectors,
+                    );
                     if let Some(existing) = self.index.find_mut(hash64, |e| {
                         e.blake3_256 == ticket.blake3_256 && e.byte_len == ticket.byte_len as u64
                     }) {

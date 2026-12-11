@@ -102,6 +102,55 @@ pub enum FusedStepKind {
     ChildWorkflowTimedOut = 37,
 }
 
+impl FusedStepKind {
+    /// Returns `true` iff this fused step corresponds to a billable user/workflow action,
+    /// excluding internal engine completions, timer firings, timeouts, cancellations, and
+    /// empty workflow turns.
+    #[inline]
+    pub const fn is_billable_step(self) -> bool {
+        match self {
+            Self::WorkflowStarted
+            | Self::ActivityScheduled
+            | Self::TimerStarted
+            | Self::WorkflowSignaled
+            | Self::MarkerRecorded
+            | Self::WorkflowContinuedAsNew
+            | Self::UpsertSearchAttributes
+            | Self::ChildWorkflowInitiated
+            | Self::SignalExternalInitiated
+            | Self::WorkflowUpdateAccepted => true,
+
+            Self::ActivityCompleted
+            | Self::TimerFired
+            | Self::WorkflowCompleted
+            | Self::TimerCanceled
+            | Self::ActivityFailed
+            | Self::WorkflowTaskEmpty
+            | Self::WorkflowFailed
+            | Self::WorkflowCancelRequested
+            | Self::WorkflowCanceled
+            | Self::WorkflowTerminated
+            | Self::ActivityTimedOut
+            | Self::ActivityCancelRequested
+            | Self::ActivityCanceled
+            | Self::ChildWorkflowStarted
+            | Self::ChildWorkflowStartFailed
+            | Self::ChildWorkflowCompleted
+            | Self::ChildWorkflowFailed
+            | Self::ChildWorkflowCanceled
+            | Self::ChildWorkflowTerminated
+            | Self::CancelExternalInitiated
+            | Self::ExternalWorkflowCancelRequested
+            | Self::SignalExternalFailed
+            | Self::ExternalWorkflowSignaled
+            | Self::WorkflowUpdateCompleted
+            | Self::CancelExternalFailed
+            | Self::WorkflowTimedOut
+            | Self::ChildWorkflowTimedOut => false,
+        }
+    }
+}
+
 /// Compact in-arena step transition node linked to a `DagChunkNode` so hot workflows and
 /// forked branches replay ancestor steps straight from L2/L3 cache with zero NVMe reads
 /// and zero byte duplication across branches.

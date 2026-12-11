@@ -7,8 +7,8 @@
 //! kept identical on purpose: `DescribeSchedule` returns the canonical form to SDKs, and the
 //! times a schedule fires at must be the ones Temporal would compute for the same spec.
 
-use chrono::{Datelike, Offset, TimeZone, Timelike, Utc};
-use chrono_tz::Tz;
+use jiff::tz::TimeZone;
+use jiff::Timestamp;
 use flux_proto::temporal::api::schedule::v1::{
     CalendarSpec, IntervalSpec, Range, ScheduleSpec, StructuredCalendarSpec,
 };
@@ -708,16 +708,15 @@ pub fn compile_request_spec(spec: &ScheduleSpec) -> Result<CompiledSpec, String>
 }
 
 /// `time.LoadLocation`, for the names a schedule may carry.
-fn load_timezone(name: &str) -> Result<Tz, String> {
+fn load_timezone(name: &str) -> Result<TimeZone, String> {
     // "Local" is the server's zone in Go; a Flux node runs in UTC.
     if name.is_empty() || name == "UTC" || name == "Local" {
-        return Ok(Tz::UTC);
+        return Ok(TimeZone::UTC);
     }
     if name.contains("..") || name.starts_with('/') || name.contains('\\') {
         return Err("time: invalid location name".into());
     }
-    name.parse::<Tz>()
-        .map_err(|_| format!("unknown time zone {name}"))
+    TimeZone::get(name).map_err(|_| format!("unknown time zone {name}"))
 }
 
 /// Calls `f` for every value of `ranges` that lies in `lo..=hi`. The ranges of an exclude
@@ -773,24 +772,20 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
     era * 146_097 + doe - 719_468
 }
 
-fn utc_offset_at(tz: Tz, unix: i64) -> i64 {
-    let Some(utc) = chrono::DateTime::<Utc>::from_timestamp(unix, 0) else {
+fn utc_offset_at(tz: &TimeZone, unix: i64) -> i64 {
+    let Ok(ts) = Timestamp::from_second(unix) else {
         return 0;
     };
-    i64::from(
-        tz.offset_from_utc_datetime(&utc.naive_utc())
-            .fix()
-            .local_minus_utc(),
-    )
+    i64::from(tz.to_offset(ts).seconds())
 }
 
 /// Go's `time.Date(y, mo, d, h, m, s, 0, tz).Unix()`. For a wall-clock time that a
 /// daylight-saving change skips or repeats, Go resolves it in a specific way (a skipped time
 /// lands an hour earlier on the clock, a repeated time is its first occurrence), and the
 /// next-time search below depends on exactly that.
-fn go_date(tz: Tz, y: i64, mo: i64, d: i64, h: i64, m: i64, s: i64) -> i64 {
+fn go_date(tz: &TimeZone, y: i64, mo: i64, d: i64, h: i64, m: i64, s: i64) -> i64 {
     let wall = days_from_civil(y, mo, d) * 86_400 + h * 3_600 + m * 60 + s;
-    if tz == Tz::UTC {
+    if tz == &TimeZone::UTC {
         return wall;
     }
     let guess = utc_offset_at(tz, wall);
@@ -810,8 +805,8 @@ struct LocalTime {
     weekday: i64,
 }
 
-fn local_time(tz: Tz, unix: i64) -> Option<LocalTime> {
-    let local = chrono::DateTime::<Utc>::from_timestamp(unix, 0)?.with_timezone(&tz);
+fn local_time(tz: &TimeZone, unix: i64) -> Option<LocalTime> {
+    let local = tz.to_datetime(Timestamp::from_second(unix).ok()?);
     Some(LocalTime {
         year: i64::from(local.year()),
         month: i64::from(local.month()),
@@ -819,13 +814,13 @@ fn local_time(tz: Tz, unix: i64) -> Option<LocalTime> {
         hour: i64::from(local.hour()),
         minute: i64::from(local.minute()),
         second: i64::from(local.second()),
-        weekday: i64::from(local.weekday().num_days_from_sunday()),
+        weekday: i64::from(local.weekday().to_sunday_zero_offset()),
     })
 }
 
 #[derive(Clone, Debug)]
 struct CompiledCalendar {
-    tz: Tz,
+    tz: TimeZone,
     /// `None` matches every year: `*` is the empty range list.
     years: Option<Vec<i64>>,
     month: u64,
@@ -841,7 +836,7 @@ fn bit(bits: u64, value: i64) -> bool {
 }
 
 impl CompiledCalendar {
-    fn new(cal: &StructuredCalendarSpec, tz: Tz) -> Self {
+    fn new(cal: &StructuredCalendarSpec, tz: TimeZone) -> Self {
         let years = (!cal.year.is_empty()).then(|| {
             let mut values = Vec::new();
             for_each_value(
@@ -881,7 +876,7 @@ impl CompiledCalendar {
     }
 
     fn matches(&self, unix: i64) -> bool {
-        let Some(t) = local_time(self.tz, unix) else {
+        let Some(t) = local_time(&self.tz, unix) else {
             return false;
         };
         self.year_matches(t.year)
@@ -894,11 +889,11 @@ impl CompiledCalendar {
     }
 
     fn weekday_of(&self, y: i64, mo: i64, d: i64, h: i64, m: i64, s: i64) -> i64 {
-        local_time(self.tz, go_date(self.tz, y, mo, d, h, m, s)).map_or(-1, |t| t.weekday)
+        local_time(&self.tz, go_date(&self.tz, y, mo, d, h, m, s)).map_or(-1, |t| t.weekday)
     }
 
     fn local_hour(&self, unix: i64) -> i64 {
-        local_time(self.tz, unix).map_or(-1, |t| t.hour)
+        local_time(&self.tz, unix).map_or(-1, |t| t.hour)
     }
 
     /// The earliest matching time strictly after `unix`, at one-second resolution.
@@ -906,7 +901,7 @@ impl CompiledCalendar {
         if self.can_never_match() {
             return None;
         }
-        let tz = self.tz;
+        let tz = &self.tz;
         let start = local_time(tz, unix)?;
         let (mut y, mut mo, mut d) = (start.year, start.month, start.day);
         let (mut h, mut m, mut s) = (start.hour, start.minute, start.second);
@@ -1038,12 +1033,12 @@ impl CompiledSpec {
         let calendars = spec
             .structured_calendar
             .iter()
-            .map(|cal| CompiledCalendar::new(cal, tz))
+            .map(|cal| CompiledCalendar::new(cal, tz.clone()))
             .collect();
         let excludes = spec
             .exclude_structured_calendar
             .iter()
-            .map(|cal| CompiledCalendar::new(cal, tz))
+            .map(|cal| CompiledCalendar::new(cal, tz.clone()))
             .collect();
         // Temporal schedules have one-second resolution: an interval is truncated to whole
         // seconds, with a floor of one.
@@ -1150,8 +1145,9 @@ impl CompiledSpec {
         if self.end_seconds.is_some_and(|end| seconds > end) {
             return true;
         }
-        chrono::DateTime::<Utc>::from_timestamp(seconds, 0)
-            .is_none_or(|t| t.year() > MAX_CALENDAR_YEAR)
+        Timestamp::from_second(seconds)
+            .ok()
+            .is_none_or(|ts| i32::from(TimeZone::UTC.to_datetime(ts).year()) > MAX_CALENDAR_YEAR)
     }
 
     /// Deterministic jitter in `0..max_jitter_ms`, from the nominal time and a seed that is

@@ -770,6 +770,8 @@ fn journal_record_kinds_added_by_the_parity_branches_are_unique() {
         ("sticky queue change", crate::wft_lifecycle::META_TAG_STICKY_CHANGE),
         ("compaction epoch", META_TAG_COMPACTION_EPOCH),
         ("workflow pause", crate::wft_lifecycle::META_TAG_WORKFLOW_PAUSE),
+        ("schedule upsert", META_TAG_SCHEDULE_UPSERT),
+        ("schedule delete", META_TAG_SCHEDULE_DELETE),
     ];
     for (i, (name, tag)) in added.iter().enumerate() {
         assert!(*tag > MAIN_LAST_TAG, "{name} reuses main's tag {tag}");

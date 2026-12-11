@@ -3204,4 +3204,207 @@ mod tests {
         }
     }
 
+
+    #[test]
+    fn billable_step_count_classifier_fork_cold_recovery_and_default_arena_sizing() {
+        // 1. Canonical billable step classifier: true for user actions, false for internal transitions.
+        for billable in [
+            FusedStepKind::WorkflowStarted,
+            FusedStepKind::ActivityScheduled,
+            FusedStepKind::TimerStarted,
+            FusedStepKind::WorkflowSignaled,
+            FusedStepKind::MarkerRecorded,
+            FusedStepKind::WorkflowContinuedAsNew,
+            FusedStepKind::UpsertSearchAttributes,
+            FusedStepKind::ChildWorkflowInitiated,
+            FusedStepKind::SignalExternalInitiated,
+            FusedStepKind::WorkflowUpdateAccepted,
+        ] {
+            assert!(
+                billable.is_billable_step(),
+                "{billable:?} must be billable"
+            );
+        }
+        for non_billable in [
+            FusedStepKind::ActivityCompleted,
+            FusedStepKind::ActivityFailed,
+            FusedStepKind::ActivityTimedOut,
+            FusedStepKind::ActivityCanceled,
+            FusedStepKind::ActivityCancelRequested,
+            FusedStepKind::TimerFired,
+            FusedStepKind::TimerCanceled,
+            FusedStepKind::WorkflowCompleted,
+            FusedStepKind::WorkflowFailed,
+            FusedStepKind::WorkflowCanceled,
+            FusedStepKind::WorkflowTerminated,
+            FusedStepKind::WorkflowTimedOut,
+            FusedStepKind::WorkflowCancelRequested,
+            FusedStepKind::WorkflowTaskEmpty,
+            FusedStepKind::ChildWorkflowStarted,
+            FusedStepKind::ChildWorkflowStartFailed,
+            FusedStepKind::ChildWorkflowCompleted,
+            FusedStepKind::ChildWorkflowFailed,
+            FusedStepKind::ChildWorkflowTimedOut,
+            FusedStepKind::ChildWorkflowCanceled,
+            FusedStepKind::ChildWorkflowTerminated,
+            FusedStepKind::SignalExternalFailed,
+            FusedStepKind::ExternalWorkflowSignaled,
+            FusedStepKind::CancelExternalInitiated,
+            FusedStepKind::CancelExternalFailed,
+            FusedStepKind::ExternalWorkflowCancelRequested,
+            FusedStepKind::WorkflowUpdateCompleted,
+        ] {
+            assert!(
+                !non_billable.is_billable_step(),
+                "{non_billable:?} must NOT be billable"
+            );
+        }
+
+        // 2. Default `ShardConfig` auto-sizes `HugeArena` down from 256 MiB to ~88-94 MiB.
+        let def_cfg = ShardConfig::default();
+        assert_eq!(def_cfg.arena_bytes, 0);
+        let mut def_drv = SimDriver::new(0xB111_0001);
+        let def_core = ShardCore::boot(&mut def_drv, &PathBuf::from("/def_arena"), def_cfg, 1_000)
+            .unwrap();
+        let cap_mib = def_core.arena_capacity_bytes() / (1024 * 1024);
+        let used_mib = def_core.arena_used_bytes() / (1024 * 1024);
+        assert!(
+            (76..=104).contains(&cap_mib),
+            "expected right-sized default HugeArena in 76..=104 MiB (down from 256 MiB), got {cap_mib} MiB (used {used_mib} MiB)"
+        );
+        assert!(def_core.arena_used_bytes() <= def_core.arena_capacity_bytes());
+        drop(def_core);
+
+        // Explicit `arena_bytes > min_arena_bytes` is still respected.
+        let explicit_cfg = ShardConfig {
+            arena_bytes: 160 * 1024 * 1024,
+            ..ShardConfig::default()
+        };
+        let explicit_core = ShardCore::boot(
+            &mut def_drv,
+            &PathBuf::from("/explicit_arena"),
+            explicit_cfg,
+            1_000,
+        )
+        .unwrap();
+        assert_eq!(explicit_core.arena_capacity_bytes(), 160 * 1024 * 1024);
+        drop(explicit_core);
+
+        // 3. End-to-end `billable_step_count` across live steps, fork, cold sleep/wake, crash
+        //    recovery, and `ArchivedTerminalSummary`!
+        let cfg = ShardConfig {
+            arena_bytes: 0,
+            wal_segment_bytes: 512 * 1024,
+            cas_arena_bytes: 256 * 1024,
+            cold_segment_bytes: 256 * 1024,
+            max_hot_executions: 64,
+            max_dag_chunks: 256,
+            max_hot_steps: 2048,
+            max_timers: 256,
+            max_cold_executions: 32,
+            ..ShardConfig::default()
+        };
+        let dir = PathBuf::from("/billable_steps_test");
+        let mut drv = SimDriver::new(0xB111_0002);
+        let mut core = ShardCore::boot(&mut drv, &dir, cfg, 1_000).unwrap();
+
+        let flush = |c: &mut ShardCore, d: &mut SimDriver| {
+            c.flush_staged_and_emit_replication(d, None).unwrap();
+            while c.wal.is_flush_in_flight() {
+                c.poll_io_completions(d, 1, None).unwrap();
+            }
+        };
+
+        let root_id = 0xB111_CAFEu128;
+        let k0 = ExecutionKey {
+            namespace_id: 1,
+            root_exec_id: root_id,
+            branch_id: 0,
+        };
+
+        // Step 0: WorkflowStarted (+1 billable)
+        core.start_workflow(&mut drv, 1, root_id, 42, b"input", 1_000)
+            .unwrap();
+        flush(&mut core, &mut drv);
+        let s0 = core.get_execution(&k0).unwrap();
+        assert_eq!(s0.next_step_seq, 1);
+        assert_eq!(s0.billable_step_count, 1);
+
+        // Step 1: ActivityScheduled (+1 billable -> 2)
+        let _wft = core.poll_workflow_task(5_000, 1_005).unwrap();
+        core.complete_turn_schedule_activity(&mut drv, k0, 1, 100, b"act_arg", 5_000, 1_010)
+            .unwrap();
+        flush(&mut core, &mut drv);
+        assert_eq!(core.get_execution(&k0).unwrap().billable_step_count, 2);
+
+        // Step 2: ActivityCompleted (+0 billable -> still 2!)
+        let _act = core.poll_activity_task(1_015).unwrap();
+        core.complete_activity_task(&mut drv, k0, 1, b"act_res", 1_020)
+            .unwrap();
+        flush(&mut core, &mut drv);
+        let s_after_act = core.get_execution(&k0).unwrap();
+        assert_eq!(s_after_act.next_step_seq, 3);
+        assert_eq!(s_after_act.billable_step_count, 2);
+
+        // Step 3: TimerStarted (+1 billable -> 3)
+        let _wft2 = core.poll_workflow_task(5_000, 1_025).unwrap();
+        core.complete_turn_start_timer(&mut drv, k0, 77, 100, 1_030)
+            .unwrap();
+        flush(&mut core, &mut drv);
+        assert_eq!(core.get_execution(&k0).unwrap().billable_step_count, 3);
+
+        // Cold-evict sleeping workflow and wake it -> must preserve `billable_step_count == 3`!
+        core.evict_workflow_to_cold(&mut drv, k0).unwrap();
+        core.wake_workflow_from_cold(&mut drv, k0, 1_040).unwrap();
+        assert_eq!(core.get_execution(&k0).unwrap().billable_step_count, 3);
+
+        // Step 4: TimerFired (+0 billable -> still 3!)
+        core.tick_timers(&mut drv, 1_200).unwrap();
+        flush(&mut core, &mut drv);
+        let s_after_timer = core.get_execution(&k0).unwrap();
+        assert_eq!(s_after_timer.next_step_seq, 5);
+        assert_eq!(s_after_timer.billable_step_count, 3);
+
+        // Fork 2 branches -> both children inherit `billable_step_count == 3`!
+        let mut branch_ids = [0u32; 2];
+        core.fork_workflow(&mut drv, k0, 1, 1_210, &mut branch_ids)
+            .unwrap();
+        flush(&mut core, &mut drv);
+        let k1 = ExecutionKey {
+            namespace_id: 1,
+            root_exec_id: root_id,
+            branch_id: branch_ids[0],
+        };
+        assert_eq!(core.get_execution(&k1).unwrap().billable_step_count, 3);
+
+        // Step 5 on k0: WorkflowSignaled (+1 billable -> 4)
+        core.signal_workflow(&mut drv, k0, 1, b"sig", 1_220).unwrap();
+        flush(&mut core, &mut drv);
+        assert_eq!(core.get_execution(&k0).unwrap().billable_step_count, 4);
+
+        // Step 6 on k0: WorkflowCompleted (+0 billable -> still 4, total steps = 7!)
+        let _wft3 = core
+            .poll_workflow_task_matching(5_000, 1_225, |k| *k == k0)
+            .unwrap();
+        core.complete_workflow(&mut drv, k0, b"done", 1_230).unwrap();
+        flush(&mut core, &mut drv);
+        let s_done = core.get_execution(&k0).unwrap();
+        assert_eq!(s_done.next_step_seq, 7);
+        assert_eq!(s_done.billable_step_count, 4);
+
+        // Verify `ArchivedTerminalSummary::from_slot` captures exact `billable_step_count == 4`.
+        let arch = ArchivedTerminalSummary::from_slot(s_done, &core.dag);
+        assert_eq!(arch.step_count(), 7);
+        assert_eq!(arch.billable_step_count, 4);
+
+        // Crash & reboot -> recovered `k0` and forked `k1` retain exact `billable_step_count`!
+        drop(core);
+        drv.simulate_power_loss_reset();
+        let rec = ShardCore::boot(&mut drv, &dir, cfg, 1_300).unwrap();
+        let rec_k0 = rec.get_execution(&k0).unwrap();
+        assert_eq!(rec_k0.next_step_seq, 7);
+        assert_eq!(rec_k0.billable_step_count, 4);
+        let rec_k1 = rec.get_execution(&k1).unwrap();
+        assert_eq!(rec_k1.billable_step_count, 3);
+    }
 }

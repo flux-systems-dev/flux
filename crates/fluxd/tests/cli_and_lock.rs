@@ -125,7 +125,7 @@ fn fluxd_ephemeral_ports_fs2_double_daemon_lock_and_single_node_cli_surface() {
     let mut rdr = BufReader::new(stdout);
     let mut banner = String::new();
     let mut http_endpoint = String::new();
-    for _ in 0..5 {
+    for _ in 0..6 {
         let mut line = String::new();
         let n = rdr.read_line(&mut line).unwrap_or(0);
         if n == 0 {
@@ -143,6 +143,10 @@ fn fluxd_ephemeral_ports_fs2_double_daemon_lock_and_single_node_cli_surface() {
     assert!(
         banner.contains("Telemetry     : disabled (source build)"),
         "source build must default telemetry OFF in banner, got:\n{banner}"
+    );
+    assert!(
+        banner.contains("single-node production up to 16 vCPUs"),
+        "startup banner must mention single-node production scope, got:\n{banner}"
     );
     assert!(
         !banner.contains(":0\n") && !banner.contains(":0/"),

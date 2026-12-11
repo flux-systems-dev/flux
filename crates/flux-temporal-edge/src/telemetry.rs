@@ -17,6 +17,7 @@ const MAX_IN_MEMORY_TRACES: usize = 500;
 const MAX_ERROR_LOG_BYTES: u64 = 2 * 1024 * 1024; // 2 MiB rotation cap
 const MAX_TRACE_LOG_BYTES: u64 = 2 * 1024 * 1024; // 2 MiB rotation cap
 const MAX_CRASH_RECORDS_RETURNED: usize = 50;
+const MAX_BILLABLE_STEP_NAMESPACES: usize = 4096;
 
 #[inline]
 pub fn telemetry_now_ms() -> u64 {
@@ -507,6 +508,8 @@ struct EdgeTelemetryInner {
     crash_count_cached: AtomicU64,
     stderr_log_window: Mutex<(u64, u32)>,
     rpc_stats: RwLock<HashMap<String, Arc<RpcMethodAtomics>>>,
+    billable_steps_total: AtomicU64,
+    billable_steps_by_ns: Mutex<HashMap<String, u64>>,
     file_write_lock: Mutex<()>,
 }
 
@@ -624,6 +627,8 @@ impl EdgeTelemetry {
                 crash_count_cached: AtomicU64::new(crash_lines_count),
                 stderr_log_window: Mutex::new((now / 1000, 0)),
                 rpc_stats: RwLock::new(HashMap::new()),
+                billable_steps_total: AtomicU64::new(0),
+                billable_steps_by_ns: Mutex::new(HashMap::new()),
                 file_write_lock: Mutex::new(()),
             }),
         }
@@ -1033,6 +1038,39 @@ impl EdgeTelemetry {
             .collect()
     }
 
+    pub fn record_billable_steps(&self, namespace: &str, count: u64) {
+        if count == 0 {
+            return;
+        }
+        self.inner
+            .billable_steps_total
+            .fetch_add(count, Ordering::Relaxed);
+        let ns = if namespace.is_empty() {
+            "default"
+        } else {
+            namespace
+        };
+        let ns_key = if ns.len() <= 96 {
+            std::borrow::Cow::Borrowed(ns)
+        } else {
+            std::borrow::Cow::Owned(truncate_str(ns, 96))
+        };
+        let mut by_ns = self
+            .inner
+            .billable_steps_by_ns
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = by_ns.get_mut(ns_key.as_ref()) {
+            *entry = entry.saturating_add(count);
+        } else if by_ns.len() < MAX_BILLABLE_STEP_NAMESPACES {
+            by_ns.insert(ns_key.into_owned(), count);
+        }
+    }
+
+    pub fn billable_steps_total(&self) -> u64 {
+        self.inner.billable_steps_total.load(Ordering::Relaxed)
+    }
+
     pub fn format_prometheus_metrics(&self, active_pollers: usize) -> String {
         use std::fmt::Write as _;
         let mut out = String::with_capacity(2048);
@@ -1072,6 +1110,39 @@ impl EdgeTelemetry {
         let _ = writeln!(out, "# HELP flux_crashes_recorded_total Total panic or unclean_exit records in crashes.jsonl.");
         let _ = writeln!(out, "# TYPE flux_crashes_recorded_total counter");
         let _ = writeln!(out, "flux_crashes_recorded_total{{replica=\"{rep}\"}} {crashes}");
+
+        let billable_total = self.inner.billable_steps_total.load(Ordering::Relaxed);
+        let _ = writeln!(
+            out,
+            "# HELP flux_billable_steps_total Total billable workflow state transitions (excludes non-billable internal DAG transitions)."
+        );
+        let _ = writeln!(out, "# TYPE flux_billable_steps_total counter");
+        let _ = writeln!(
+            out,
+            "flux_billable_steps_total{{replica=\"{rep}\"}} {billable_total}"
+        );
+
+        let mut billable_ns: Vec<(String, u64)> = {
+            let map = self
+                .inner
+                .billable_steps_by_ns
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            map.iter().map(|(k, &v)| (k.clone(), v)).collect()
+        };
+        billable_ns.sort_by(|a, b| a.0.cmp(&b.0));
+        let _ = writeln!(
+            out,
+            "# HELP flux_billable_steps_by_namespace_total Total billable workflow state transitions per namespace (excludes non-billable internal DAG transitions)."
+        );
+        let _ = writeln!(out, "# TYPE flux_billable_steps_by_namespace_total counter");
+        for (ns, count) in &billable_ns {
+            let escaped_ns = escape_prom_label(ns);
+            let _ = writeln!(
+                out,
+                "flux_billable_steps_by_namespace_total{{replica=\"{rep}\",namespace=\"{escaped_ns}\"}} {count}"
+            );
+        }
 
         let stats = self.rpc_method_stats();
         let _ = writeln!(out, "# HELP flux_grpc_requests_total Total gRPC calls per WorkflowService method.");
@@ -1235,6 +1306,19 @@ fn truncate_str(s: &str, max_chars: usize) -> String {
     } else {
         s.chars().take(max_chars).collect()
     }
+}
+
+fn escape_prom_label(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            _ => out.push(ch),
+        }
+    }
+    out
 }
 
 pub fn grpc_code_name(code: tonic::Code) -> &'static str {
@@ -1457,5 +1541,44 @@ mod tests {
         assert_eq!(errs[0].message, "workflow_id must not be empty");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn billable_steps_counters_and_prometheus_output() {
+        let tel = EdgeTelemetry::open(None, 1);
+        assert_eq!(tel.billable_steps_total(), 0);
+
+        // Zero count must be a no-op (must not create namespace cardinality entry).
+        tel.record_billable_steps("empty-ns", 0);
+        assert_eq!(tel.billable_steps_total(), 0);
+
+        tel.record_billable_steps("prod", 3);
+        tel.record_billable_steps("staging", 2);
+        tel.record_billable_steps("prod", 5);
+        assert_eq!(tel.billable_steps_total(), 10);
+
+        let prom = tel.format_prometheus_metrics(4);
+        assert!(prom.contains("# TYPE flux_billable_steps_total counter"));
+        assert!(prom.contains("flux_billable_steps_total{replica=\"1\"} 10"));
+        assert!(prom.contains("# TYPE flux_billable_steps_by_namespace_total counter"));
+        assert!(prom.contains("flux_billable_steps_by_namespace_total{replica=\"1\",namespace=\"prod\"} 8"));
+        assert!(prom.contains("flux_billable_steps_by_namespace_total{replica=\"1\",namespace=\"staging\"} 2"));
+        assert!(!prom.contains("namespace=\"empty-ns\""));
+
+        // Verify 4096 namespace cardinality cap still increments global total.
+        for i in 0..(MAX_BILLABLE_STEP_NAMESPACES + 10) {
+            tel.record_billable_steps(&format!("ns-{i}"), 1);
+        }
+        assert_eq!(
+            tel.billable_steps_total(),
+            10 + (MAX_BILLABLE_STEP_NAMESPACES as u64) + 10
+        );
+        let ns_len = tel
+            .inner
+            .billable_steps_by_ns
+            .lock()
+            .unwrap()
+            .len();
+        assert_eq!(ns_len, MAX_BILLABLE_STEP_NAMESPACES);
     }
 }

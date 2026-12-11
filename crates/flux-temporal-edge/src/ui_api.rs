@@ -137,19 +137,37 @@ impl EdgeObservabilityState {
             let bg_ns = Arc::clone(&registered_namespaces);
             let bg_ns_path = namespaces_persist_path.clone();
             rt.spawn(async move {
-                // Initial boot reconciliation + watermark-gated 5,000 ms background sweep (`FLUX-007`):
-                // zero snapshots and zero SQLite writes run when shards are idle (`0.0%` idle CPU).
+                // Run full `ReconcileShard` once on startup (and on leader/failover transitions),
+                // and run a watermark-gated 300s (5-minute) background safety sweep since
+                // `flush_dirty_visibility_keys` already pushes real-time incremental upserts.
                 let mut last_watermarks: HashMap<u32, (u64, u64, u64, u64, usize)> = HashMap::new();
-                let mut ticker = tokio::time::interval(Duration::from_millis(5000));
+                let mut last_leader_state: HashMap<u32, bool> = HashMap::new();
+                let mut last_reconcile_at: HashMap<u32, std::time::Instant> = HashMap::new();
+                const SAFETY_RECONCILE_INTERVAL: Duration = Duration::from_secs(300);
+                let mut ticker = tokio::time::interval(Duration::from_secs(5));
                 ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 loop {
                     ticker.tick().await;
-                    for s in &bg_shards {
+                    let now_inst = std::time::Instant::now();
+                    for (idx, s) in bg_shards.iter().enumerate() {
+                        let sid_hint = idx as u32;
+                        let is_initial = !last_reconcile_at.contains_key(&sid_hint);
+                        let now_leader = s.is_leader();
+                        let role_changed = last_leader_state
+                            .get(&sid_hint)
+                            .is_some_and(|&prev| prev != now_leader);
+                        let safety_due = last_reconcile_at
+                            .get(&sid_hint)
+                            .is_some_and(|t| now_inst.duration_since(*t) >= SAFETY_RECONCILE_INTERVAL);
+                        if !is_initial && !role_changed && !safety_due {
+                            continue;
+                        }
                         let Ok((sid, wm)) = s.visibility_watermark().await else {
                             continue;
                         };
-                        let is_initial = !last_watermarks.contains_key(&sid);
-                        if last_watermarks.get(&sid) == Some(&wm) {
+                        last_leader_state.insert(sid_hint, now_leader);
+                        if !is_initial && !role_changed && last_watermarks.get(&sid) == Some(&wm) {
+                            last_reconcile_at.insert(sid_hint, now_inst);
                             continue;
                         }
                         if let Ok((sid, items)) = s.snapshot_shard_visibility().await {
@@ -172,6 +190,7 @@ impl EdgeObservabilityState {
                             }
                             bg_vis.record_reconcile_shard(sid, items);
                             last_watermarks.insert(sid, wm);
+                            last_reconcile_at.insert(sid_hint, now_inst);
                         }
                     }
                 }
@@ -398,6 +417,8 @@ pub struct DagBranchNode {
     pub is_pruned: bool,
     pub fork_step: u32,
     pub step_count: u32,
+    #[serde(default)]
+    pub billable_steps: u32,
     pub diverged_steps_count: usize,
     pub start_time_ms: u64,
     pub close_time_ms: Option<u64>,

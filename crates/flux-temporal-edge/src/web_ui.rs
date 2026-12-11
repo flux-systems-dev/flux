@@ -500,7 +500,7 @@ function renderWorkflows() {
       <td>${esc(w.workflow_id)}${forkBadge}${childBadge}</td>
       <td>${esc(w.workflow_type)}</td>
       <td>${esc(w.task_queue)}</td>
-      <td>${w.step_count}</td>
+      <td title="${w.billable_steps ?? 0} billable / ${w.step_count} total steps">${w.step_count} (${w.billable_steps ?? 0})</td>
     </tr>`;
   }).join('');
 }
@@ -602,7 +602,7 @@ setupTimer();
 "##;
 
 /// Embedded SPA static assets (`(relative_path, content_type, bytes)`).
-/// Built from `ui/` via `npm run build` into `crates/flux-temporal-edge/ui_dist/`.
+/// Built from `ui/` via `npm run sync-ui` into `crates/flux-temporal-edge/ui_dist/`.
 pub const EMBEDDED_UI_ASSETS: &[(&str, &str, &[u8])] = &[
     (
         "index.html",

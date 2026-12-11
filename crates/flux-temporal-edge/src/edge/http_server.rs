@@ -319,7 +319,10 @@ pub(crate) fn format_prometheus_metrics(snaps: &[ShardTelemetrySnapshot]) -> Str
     out
 }
 
-pub(crate) fn format_status_json(snaps: &[ShardTelemetrySnapshot]) -> String {
+pub(crate) fn format_status_json_with_billable(
+    snaps: &[ShardTelemetrySnapshot],
+    billable_steps_total: u64,
+) -> String {
     use std::fmt::Write as _;
     let leaders = snaps.iter().filter(|s| s.is_leader).count();
     let total_hot: u64 = snaps.iter().map(|s| s.hot_executions as u64).sum();
@@ -327,11 +330,12 @@ pub(crate) fn format_status_json(snaps: &[ShardTelemetrySnapshot]) -> String {
     let mut out = String::with_capacity(2048);
     let _ = write!(
         out,
-        "{{\"ok\":true,\"version\":\"1.26.0-flux\",\"shards_count\":{},\"leaders_count\":{},\"hot_executions_total\":{},\"archived_evictions_total\":{},\"shards\":[",
+        "{{\"ok\":true,\"version\":\"1.26.0-flux\",\"shards_count\":{},\"leaders_count\":{},\"hot_executions_total\":{},\"archived_evictions_total\":{},\"billable_steps_total\":{},\"shards\":[",
         snaps.len(),
         leaders,
         total_hot,
-        total_evicted
+        total_evicted,
+        billable_steps_total
     );
     for (idx, s) in snaps.iter().enumerate() {
         if idx > 0 {
@@ -427,7 +431,7 @@ pub(crate) fn format_workflows_json(wfs: &[RecentWorkflowSummary]) -> String {
         }
         let _ = write!(
             out,
-            "{{\"shard_id\":{},\"branch_id\":{},\"total_branches\":{},\"namespace\":\"{}\",\"workflow_id\":\"{}\",\"run_id\":\"{}\",\"parent_workflow_id\":\"{}\",\"workflow_type\":\"{}\",\"task_queue\":\"{}\",\"status\":\"{}\",\"step_count\":{},\"last_active_ms\":{}}}",
+            "{{\"shard_id\":{},\"branch_id\":{},\"total_branches\":{},\"namespace\":\"{}\",\"workflow_id\":\"{}\",\"run_id\":\"{}\",\"parent_workflow_id\":\"{}\",\"workflow_type\":\"{}\",\"task_queue\":\"{}\",\"status\":\"{}\",\"step_count\":{},\"billable_steps\":{},\"last_active_ms\":{}}}",
             w.shard_id,
             w.branch_id,
             w.total_branches,
@@ -439,6 +443,7 @@ pub(crate) fn format_workflows_json(wfs: &[RecentWorkflowSummary]) -> String {
             json_escape_str(&w.task_queue),
             json_escape_str(&w.status),
             w.step_count,
+            w.billable_steps,
             w.last_active_ms
         );
     }
@@ -1550,7 +1555,10 @@ async fn fallback_http_handler(
                 prom,
             )
         }
-        "/status.json" => json_resp(StatusCode::OK, format_status_json(&snaps)),
+        "/status.json" => json_resp(
+            StatusCode::OK,
+            format_status_json_with_billable(&snaps, st.obs.telemetry.billable_steps_total()),
+        ),
         "/status.txt" | "/" => {
             if path == "/"
                 && !auth_active

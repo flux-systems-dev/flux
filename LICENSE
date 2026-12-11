@@ -4,9 +4,10 @@ Parameters
 
 Licensor:             The Flux Authors, operating as Flux Systems (https://tryflux.dev), and its/their corporate successors and assigns
 
-Licensed Work:        Flux (fluxd) server and core engine crates (excluding client SDKs
-                      and compatibility test suites located under sdk/ and tests/, which
-                      are licensed separately under Apache-2.0 OR MIT).
+Licensed Work:        Flux (fluxd) server, core engine crates, and Web Console (ui/)
+                      (excluding client SDKs and compatibility test suites located
+                      under sdk/ and tests/, which are licensed separately under
+                      Apache-2.0 OR MIT).
                       The Licensed Work is Copyright (c) 2026 The Flux Authors, operating as Flux Systems (https://tryflux.dev). All Rights Reserved.
 
 Additional Use Grant: You (the "Licensee") may make Production Use of the Licensed Work,

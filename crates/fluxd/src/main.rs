@@ -15,10 +15,11 @@ use flux_temporal_edge::{
     SingleNodeAuth, TemporalWorkflowServiceServer, WorkflowExecution,
 };
 use fs2::FileExt;
-use rustls::pki_types::{CertificateDer, ServerName};
+use rustls::pki_types::pem::{Error as PemError, PemObject as _};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use std::fmt::Write as _;
 use std::fs::{File, OpenOptions};
-use std::io::{BufReader, Write as _};
+use std::io::Write as _;
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -28,6 +29,9 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tonic::transport::server::{Connected, TcpConnectInfo};
 use tonic::transport::Server;
+
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 fn ensure_rustls_ring_provider() {
     static INIT: OnceLock<()> = OnceLock::new();
@@ -355,8 +359,7 @@ fn build_https_root_store(custom_ca: Option<&Path>) -> Result<rustls::RootCertSt
         let is_explicit = custom_ca.is_some_and(|ex| ex == p);
         match File::open(&p) {
             Ok(f) => {
-                let mut rdr = BufReader::new(f);
-                let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut rdr)
+                let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_reader_iter(f)
                     .collect::<Result<Vec<_>, _>>()
                     .map_err(|e| format!("invalid CA certificate PEM '{}': {e}", p.display()))?;
                 if is_explicit && certs.is_empty() {
@@ -1153,26 +1156,25 @@ fn build_grpc_tls_acceptor(
     client_ca_pem: Option<&[u8]>,
 ) -> Result<tokio_rustls::TlsAcceptor, String> {
     ensure_rustls_ring_provider();
-    let certs: Vec<CertificateDer<'static>> =
-        rustls_pemfile::certs(&mut BufReader::new(cert_pem))
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| format!("invalid --tls-cert PEM: {e}"))?;
+    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(cert_pem)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("invalid --tls-cert PEM: {e}"))?;
     if certs.is_empty() {
         return Err("--tls-cert contains zero X.509 certificates".to_string());
     }
-    let key = rustls_pemfile::private_key(&mut BufReader::new(key_pem))
-        .map_err(|e| format!("invalid --tls-key PEM: {e}"))?
-        .ok_or_else(|| "--tls-key contains no private key".to_string())?;
+    let key = PrivateKeyDer::from_pem_slice(key_pem).map_err(|e| match e {
+        PemError::NoItemsFound => "--tls-key contains no private key".to_string(),
+        other => format!("invalid --tls-key PEM: {other}"),
+    })?;
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let builder = rustls::ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|e| format!("rustls protocol versions error: {e}"))?;
     let mut srv_cfg = if let Some(ca_bytes) = client_ca_pem {
         let mut client_roots = rustls::RootCertStore::empty();
-        let ca_certs: Vec<CertificateDer<'static>> =
-            rustls_pemfile::certs(&mut BufReader::new(ca_bytes))
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|e| format!("invalid --tls-client-ca PEM: {e}"))?;
+        let ca_certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(ca_bytes)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("invalid --tls-client-ca PEM: {e}"))?;
         let (added, _) = client_roots.add_parsable_certificates(ca_certs);
         if added == 0 {
             return Err("--tls-client-ca contained zero valid CA certificates".to_string());
@@ -1508,10 +1510,11 @@ async fn run_server(args: ServerArgs, is_dev_mode: bool) -> Result<(), Box<dyn s
         }
         println!("  Data Dir      : {}", data_dir.display());
         println!("  Telemetry     : {telemetry_banner}");
+        println!("  License       : BUSL-1.1 (free for dev, CI & single-node production up to 16 vCPUs)");
         let _ = std::io::stdout().flush();
     } else {
         println!(
-            "fluxd v0.1.0 listening on {} (Temporal WorkflowService gRPC, tls={}, single-node BUSL-1.1, core={}, auth={}, data_dir={})",
+            "fluxd v0.1.0 listening on {} (Temporal WorkflowService gRPC, tls={}, single-node BUSL-1.1 up to 16 vCPUs, core={}, auth={}, data_dir={})",
             actual_grpc_addr,
             tls_enabled,
             core_id,

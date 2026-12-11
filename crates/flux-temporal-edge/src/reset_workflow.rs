@@ -971,6 +971,192 @@ fn lineage_steps(core: &ShardCore, slot: &flux_core::ExecutionSlot) -> Vec<(u32,
     steps
 }
 
+fn decode_archived_history_blob_for_reset<D: IoDriver>(
+    core: &mut ShardCore,
+    driver: &mut D,
+    href: &ArchivedHistoryRef,
+) -> Option<History> {
+    match href {
+        ArchivedHistoryRef::InlineCompressed {
+            compressed_body, ..
+        } => {
+            let body = ArchivedHistoryRef::decompress_body(compressed_body);
+            History::decode(body.as_slice()).ok()
+        }
+        ArchivedHistoryRef::Cas(ticket) => {
+            if !core.cas.contains_ticket(ticket) {
+                return None;
+            }
+            let mut buf = vec![0u8; ticket.byte_len as usize];
+            core.cas
+                .get_blob_into(driver, &mut core.pool, ticket, &mut buf)
+                .ok()
+                .and_then(|()| {
+                    let (_, body) = unpack_archived_inline_tickets_and_body(&buf);
+                    History::decode(body).ok()
+                })
+        }
+    }
+}
+
+/// If `WorkflowMeta::strip_for_closed_branch()` cleared transient maps when a run closed,
+/// rehydrate them from the run's archived `History` protobuf so `ResetWorkflowExecution`
+/// on a closed run preserves activity names/IDs/timeouts/attempts, signal names/headers,
+/// and WFT metadata without keeping those maps pinned in RAM for all closed workflows.
+fn hydrate_stripped_meta_if_needed<D: IoDriver>(
+    core: &mut ShardCore,
+    driver: &mut D,
+    base: &WorkflowMeta,
+    branch_id: u32,
+    steps: &[(u32, HotStepEntry)],
+) -> WorkflowMeta {
+    let mut m = base.clone();
+    if !m.stripped_on_close {
+        return m;
+    }
+    let Some(href) = m.archived_history_blobs.get(&branch_id).cloned() else {
+        return m;
+    };
+    let Some(mut history) = decode_archived_history_blob_for_reset(core, driver, &href) else {
+        return m;
+    };
+    let _ = resolve_archived_cas_refs_in_history(core, driver, &mut history, false, None);
+
+    let act_sched_steps: Vec<(u32, u32)> = steps
+        .iter()
+        .filter(|(_, s)| s.kind == FusedStepKind::ActivityScheduled)
+        .map(|&(cb, s)| (cb, s.activity_or_timer_id))
+        .collect();
+    let sig_steps: Vec<u32> = steps
+        .iter()
+        .filter(|(_, s)| s.kind == FusedStepKind::WorkflowSignaled)
+        .map(|(_, s)| s.activity_or_timer_id)
+        .collect();
+
+    let mut act_idx = 0usize;
+    let mut sig_idx = 0usize;
+    let mut sched_eid_to_act: HashMap<i64, (u32, u32)> = HashMap::new();
+
+    for ev in &history.events {
+        match ev.attributes {
+            Some(history_event::Attributes::ActivityTaskScheduledEventAttributes(ref a)) => {
+                if let Some(&(cb, id)) = act_sched_steps.get(act_idx) {
+                    act_idx += 1;
+                    sched_eid_to_act.insert(ev.event_id, (cb, id));
+                    if let Some(ref at) = a.activity_type {
+                        if !at.name.is_empty() {
+                            m.activity_names.insert((cb, id), at.name.clone());
+                        }
+                    }
+                    if let Some(ref tq) = a.task_queue {
+                        if !tq.name.is_empty() {
+                            m.activity_task_queues.insert((cb, id), tq.name.clone());
+                        }
+                    }
+                    if !a.activity_id.is_empty() && a.activity_id != id.to_string() {
+                        m.activity_custom_ids
+                            .insert((cb, id), a.activity_id.clone());
+                        m.activity_str_to_num
+                            .insert((cb, a.activity_id.clone()), id);
+                    }
+                    if let Some(ref pol) = a.retry_policy {
+                        m.activity_policies.insert((cb, id), pol.clone());
+                    }
+                    let dur_ms = |d: Option<&ProtoDuration>| -> Option<u64> {
+                        d.map(|x| {
+                            (x.seconds.max(0) as u64)
+                                .saturating_mul(1000)
+                                .saturating_add((x.nanos.max(0) as u64) / 1_000_000)
+                        })
+                        .filter(|&v| v > 0)
+                    };
+                    let to = ActivityTimeoutAttr {
+                        schedule_to_close_ms: dur_ms(a.schedule_to_close_timeout.as_ref()),
+                        schedule_to_start_ms: dur_ms(a.schedule_to_start_timeout.as_ref()),
+                        start_to_close_ms: dur_ms(a.start_to_close_timeout.as_ref()),
+                        heartbeat_ms: dur_ms(a.heartbeat_timeout.as_ref()),
+                        scheduled_at_ms: ev
+                            .event_time
+                            .as_ref()
+                            .map(|t| {
+                                (t.seconds.max(0) as u64)
+                                    .saturating_mul(1000)
+                                    .saturating_add((t.nanos.max(0) as u64) / 1_000_000)
+                            })
+                            .unwrap_or(0),
+                    };
+                    if to.schedule_to_close_ms.is_some()
+                        || to.schedule_to_start_ms.is_some()
+                        || to.start_to_close_ms.is_some()
+                        || to.heartbeat_ms.is_some()
+                    {
+                        m.activity_timeouts.insert((cb, id), to);
+                    }
+                    if let Some(ref hdr) = a.header {
+                        if !hdr.fields.is_empty() {
+                            m.activity_headers.insert((cb, id), hdr.clone());
+                        }
+                    }
+                    if let Some(ref prio) = a.priority {
+                        m.activity_priorities.insert((cb, id), prio.clone());
+                    }
+                }
+            }
+            Some(history_event::Attributes::ActivityTaskStartedEventAttributes(ref a)) => {
+                if let Some(&(cb, id)) = sched_eid_to_act.get(&a.scheduled_event_id) {
+                    let meta_att = m.activity_attempts.entry((cb, id)).or_default();
+                    if !a.identity.is_empty() {
+                        meta_att.started_identity = a.identity.clone();
+                    }
+                    if let Some(ref f) = a.last_failure {
+                        meta_att.retry_last_failure = Some(f.clone());
+                        m.activity_last_failures.insert((cb, id), f.clone());
+                    }
+                }
+            }
+            Some(history_event::Attributes::ActivityTaskCompletedEventAttributes(ref a)) => {
+                if let Some(&(cb, id)) = sched_eid_to_act.get(&a.scheduled_event_id) {
+                    if !a.identity.is_empty() {
+                        m.activity_attempts
+                            .entry((cb, id))
+                            .or_default()
+                            .closed_identity = Some(a.identity.clone());
+                    }
+                }
+            }
+            Some(history_event::Attributes::ActivityTaskFailedEventAttributes(ref a)) => {
+                if let Some(&(cb, id)) = sched_eid_to_act.get(&a.scheduled_event_id) {
+                    if !a.identity.is_empty() {
+                        m.activity_attempts
+                            .entry((cb, id))
+                            .or_default()
+                            .closed_identity = Some(a.identity.clone());
+                    }
+                }
+            }
+            Some(history_event::Attributes::WorkflowExecutionSignaledEventAttributes(ref a)) => {
+                if let Some(&seq_id) = sig_steps.get(sig_idx) {
+                    sig_idx += 1;
+                    if !a.signal_name.is_empty() {
+                        m.signal_names.insert(seq_id, a.signal_name.clone());
+                    }
+                    if !a.identity.is_empty() {
+                        m.signal_identities.insert(seq_id, a.identity.clone());
+                    }
+                    if let Some(ref hdr) = a.header {
+                        if !hdr.fields.is_empty() {
+                            m.signal_headers.insert(seq_id, hdr.clone());
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    m.stripped_on_close = false;
+    m
+}
+
 fn load_base_run<D: IoDriver>(
     core: &mut ShardCore,
     driver: &mut D,
@@ -991,7 +1177,15 @@ fn load_base_run<D: IoDriver>(
         }
         return Err(Status::not_found("workflow execution not found"));
     };
-    let meta = meta_map.get(&key.root_exec_id);
+    let steps = lineage_steps(core, &slot);
+    let hydrated_meta_owned: Option<WorkflowMeta> = meta_map.get(&key.root_exec_id).map(|m| {
+        if m.stripped_on_close {
+            hydrate_stripped_meta_if_needed(core, driver, m, key.branch_id, &steps)
+        } else {
+            m.clone()
+        }
+    });
+    let meta = hydrated_meta_owned.as_ref();
     let run_id = format_run_id_for_root(key.root_exec_id, key.branch_id);
     let empty_names = HashMap::new();
     let empty_custom_ids = HashMap::new();
@@ -1036,7 +1230,7 @@ fn load_base_run<D: IoDriver>(
         )));
     }
     Ok(BaseRun {
-        steps: lineage_steps(core, &slot),
+        steps,
         events: history.events,
         event_step_seqs: event_step_seqs.into_inner(),
     })
@@ -1528,10 +1722,17 @@ fn collect_reapplied_from_successors<D: IoDriver>(
             return Ok(());
         };
         let steps = lineage_steps(cx.core, &slot);
+        let next_meta_owned = cx.meta_map.get(&next_root).map(|m| {
+            if m.stripped_on_close {
+                hydrate_stripped_meta_if_needed(cx.core, cx.driver, m, 0, &steps)
+            } else {
+                m.clone()
+            }
+        });
         collect_reapplied(
             cx.core,
             cx.driver,
-            cx.meta_map.get(&next_root),
+            next_meta_owned.as_ref(),
             &steps,
             0,
             exclude,
@@ -1842,11 +2043,22 @@ fn execute<D: IoDriver>(
     let prefix = &base.steps[..prefix_end];
     let open_children = open_children_at(&base.steps, prefix_len);
 
-    let base_meta = cx
+    let base_meta_raw = cx
         .meta_map
         .get(&target.base_key.root_exec_id)
         .cloned()
         .ok_or_else(|| Status::not_found("workflow execution not found"))?;
+    let base_meta = if base_meta_raw.stripped_on_close {
+        hydrate_stripped_meta_if_needed(
+            cx.core,
+            cx.driver,
+            &base_meta_raw,
+            target.base_key.branch_id,
+            &base.steps,
+        )
+    } else {
+        base_meta_raw
+    };
     let mut reapplied = Vec::new();
     collect_reapplied(
         cx.core,

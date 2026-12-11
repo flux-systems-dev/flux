@@ -150,6 +150,7 @@ async fn two_phase_drain_readyz_503_control_endpoint_and_graceful_shard_stepdown
         branch_id: 0,
         total_branches: 1,
         step_count: 1,
+        billable_steps: 1,
         start_time_ms: 1_765_000_100,
         close_time_ms: None,
         duration_ms: 0,

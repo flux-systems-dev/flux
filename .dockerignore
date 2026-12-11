@@ -5,6 +5,7 @@ target/
 flux-data/
 sdk/
 tests/
+ui/
 *.db
 *.sqlite*
 *.flux.*

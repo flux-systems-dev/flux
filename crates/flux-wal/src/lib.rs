@@ -1661,4 +1661,250 @@ mod tests {
             .expect_err("follower must reject sector past max_sectors_per_segment");
         assert_eq!(full_err.kind(), std::io::ErrorKind::StorageFull);
     }
+
+    #[test]
+    fn chunked_wal_recovery_multi_batch_torn_tail_and_cross_chunk_hole() {
+        let mut arena = HugeArena::new(8 * 1024 * 1024).unwrap();
+        let mut pool = DmaBufferPool::from_arena(&mut arena, 256);
+        let mut sim = SimDriver::new(0xC400_2560);
+
+        // 200-sector WAL spanning > 3 chunks of 64 sectors (256 KiB).
+        let total_sectors = 200u64;
+        let sb_file = sim
+            .open_segment(&PathBuf::from("chunked.sb"), SUPERBLOCK_FILE_BYTES)
+            .unwrap();
+        let wal_file = sim
+            .open_segment(&PathBuf::from("chunked.wal"), total_sectors * (SECTOR_SIZE as u64))
+            .unwrap();
+        sim.register_dma_pool(&pool).unwrap();
+
+        let cluster_id = 0xC400_0001u64;
+        let shard_id = 7u32;
+        let genesis = compute_segment_genesis_mac(cluster_id, shard_id, 0, 1);
+        let init_sb = SuperBlockData {
+            sequence: 0,
+            cluster_id,
+            shard_id,
+            voted_for: u32::MAX,
+            consensus_term: 1,
+            active_segment_id: 0,
+            _pad: 0,
+            segment_epoch: 1,
+            base_lsn: 0,
+            anchor_prev_mac: genesis,
+            last_log_term: 0,
+        };
+        let sb = SuperBlockStore::open_or_init(&mut sim, &mut pool, sb_file, init_sb).unwrap();
+        let (mut wal, _) = SegmentedWal::open_and_recover(
+            &mut sim,
+            &mut pool,
+            &sb,
+            wal_file,
+            total_sectors * (SECTOR_SIZE as u64),
+            |_, _, _| {},
+        )
+        .unwrap();
+
+        // Write 145 valid sectors (2+ full 64-sector chunks + 17 sectors into chunk 3).
+        let mut cqes = [IoCompletion {
+            user_data: 0,
+            result: 0,
+        }; 8];
+        for i in 0..145u64 {
+            let payload = format!("chunked-record-{i:04}");
+            wal.append_record(&mut pool, 1, 0, payload.as_bytes()).unwrap();
+            assert_eq!(wal.maybe_seal_and_submit(&mut sim, &mut pool).unwrap(), Some(i));
+            let n = sim.flush_and_reap(1, &mut cqes).unwrap();
+            assert_eq!(n, 1);
+            assert_eq!(wal.on_completion(cqes[0], &mut sim, &mut pool).unwrap(), Some(i));
+        }
+
+        // Write sector 145 as a torn tail (half-written power-loss sector).
+        let mut torn = *sim.raw_sector(wal_file, 144);
+        torn[1024..].fill(0x00);
+        sim.overwrite_raw_sector(wal_file, 145, &torn);
+
+        // 1. Clean recovery stops right at torn sector 145, replaying all 145 valid sectors.
+        let _ = wal;
+        let mut recovered = Vec::new();
+        let (_wal_rec, report) = SegmentedWal::open_and_recover(
+            &mut sim,
+            &mut pool,
+            &sb,
+            wal_file,
+            total_sectors * (SECTOR_SIZE as u64),
+            |lsn, _hdr, payload| {
+                recovered.push((lsn, payload.to_vec()));
+            },
+        )
+        .unwrap();
+        assert_eq!(report.valid_sectors_replayed, 145);
+        assert_eq!(report.records_replayed, 145);
+        assert_eq!(report.next_lsn, 145);
+        assert!(report.tail_stop_reason.is_some());
+        assert_eq!(report.mid_log_corruption_hole, None);
+        assert_eq!(recovered.len(), 145);
+        assert_eq!(recovered[0].1, b"chunked-record-0000");
+        assert_eq!(recovered[63].1, b"chunked-record-0063");
+        assert_eq!(recovered[64].1, b"chunked-record-0064");
+        assert_eq!(recovered[144].1, b"chunked-record-0144");
+
+        // 2. Corrupt sector 63 (the LAST sector of chunk 0!) while sector 64+ (in chunk 1!) are intact:
+        //    proves batched lookahead spans across chunk boundaries and detects the exact hole!
+        sim.corrupt_sector_byte(wal_file, 63, 128, 0xFF);
+        let (_wal_hole, hole_report) = SegmentedWal::open_and_recover(
+            &mut sim,
+            &mut pool,
+            &sb,
+            wal_file,
+            total_sectors * (SECTOR_SIZE as u64),
+            |_, _, _| {},
+        )
+        .unwrap();
+        assert_eq!(hole_report.valid_sectors_replayed, 63);
+        let hole = hole_report
+            .mid_log_corruption_hole
+            .expect("must detect cross-chunk mid-log corruption hole at sector 63");
+        assert_eq!(hole.hole_sector_idx, 63);
+        assert_eq!(hole.hole_expected_lsn, 63);
+        assert_eq!(hole.higher_valid_lsn_found, 64);
+
+        // 3. Also test real macOS `DarwinDriver` (`F_NOCACHE`) 256 KiB chunked recovery!
+        #[cfg(target_os = "macos")]
+        {
+            use flux_io::{DarwinDriver, DurabilityMode};
+            let dir = std::env::temp_dir().join(format!(
+                "flux_wal_chunked_darwin_{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+
+            let mut ddrv = DarwinDriver::new(DurabilityMode::DirectNoCacheOnly, 64);
+            let d_sb_file = ddrv
+                .open_segment(&dir.join("c.sb"), SUPERBLOCK_FILE_BYTES)
+                .unwrap();
+            let d_wal_file = ddrv
+                .open_segment(&dir.join("c.wal"), 160 * (SECTOR_SIZE as u64))
+                .unwrap();
+            ddrv.register_dma_pool(&pool).unwrap();
+            let d_sb =
+                SuperBlockStore::open_or_init(&mut ddrv, &mut pool, d_sb_file, init_sb).unwrap();
+            let (mut d_wal, _) = SegmentedWal::open_and_recover(
+                &mut ddrv,
+                &mut pool,
+                &d_sb,
+                d_wal_file,
+                160 * (SECTOR_SIZE as u64),
+                |_, _, _| {},
+            )
+            .unwrap();
+            for i in 0..90u64 {
+                d_wal
+                    .append_record(&mut pool, 2, 0, &i.to_le_bytes())
+                    .unwrap();
+                assert_eq!(
+                    d_wal.maybe_seal_and_submit(&mut ddrv, &mut pool).unwrap(),
+                    Some(i)
+                );
+                let n = ddrv.flush_and_reap(1, &mut cqes).unwrap();
+                assert_eq!(n, 1);
+                assert_eq!(
+                    d_wal.on_completion(cqes[0], &mut ddrv, &mut pool).unwrap(),
+                    Some(i)
+                );
+            }
+            let _ = d_wal;
+            let mut d_seen = 0u64;
+            let (_d_wal2, d_rep) = SegmentedWal::open_and_recover(
+                &mut ddrv,
+                &mut pool,
+                &d_sb,
+                d_wal_file,
+                160 * (SECTOR_SIZE as u64),
+                |lsn, _hdr, payload| {
+                    assert_eq!(payload, &lsn.to_le_bytes());
+                    d_seen += 1;
+                },
+            )
+            .unwrap();
+            assert_eq!(d_rep.valid_sectors_replayed, 90);
+            assert_eq!(d_seen, 90);
+            assert_eq!(d_rep.mid_log_corruption_hole, None);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn cas_lazy_boot_registration_zero_reads_and_lazy_corruption_detection() {
+        let mut arena = HugeArena::new(4 * 1024 * 1024).unwrap();
+        let mut pool = DmaBufferPool::from_arena(&mut arena, 32);
+        let mut sim = SimDriver::new(0xCA50_1A29);
+        let arena_bytes = 16 * (SECTOR_SIZE as u64);
+        let cas_file = sim
+            .open_segment(&PathBuf::from("lazy_cas.cas"), arena_bytes)
+            .unwrap();
+        sim.register_dma_pool(&pool).unwrap();
+
+        let blob_a = vec![0xAAu8; SECTOR_SIZE];
+        let blob_b = vec![0xBBu8; SECTOR_SIZE];
+        let mut writer = Blake3CasArena::new(&mut pool, cas_file, arena_bytes, 32).unwrap();
+        let (ticket_a, wrote_a) = writer
+            .put_blob_tracked_with_gc(&mut sim, &mut pool, &blob_a, |_, _, _| {})
+            .unwrap();
+        let (ticket_b, wrote_b) = writer
+            .put_blob_tracked_with_gc(&mut sim, &mut pool, &blob_b, |_, _, _| {})
+            .unwrap();
+        assert!(wrote_a && wrote_b);
+        assert_eq!(ticket_a.start_sector, 0);
+        assert_eq!(ticket_b.start_sector, 1);
+        drop(writer);
+
+        // Reboot CAS arena and lazily register `ticket_a` and `ticket_b` with ZERO disk reads!
+        let mut rec = Blake3CasArena::new(&mut pool, cas_file, arena_bytes, 32).unwrap();
+        assert!(rec.register_recovered_ticket_lazy(&ticket_a));
+        assert!(rec.register_recovered_ticket_lazy(&ticket_b));
+        // Duplicate lazy registration of the same ticket is idempotent (`true`).
+        assert!(rec.register_recovered_ticket_lazy(&ticket_a));
+        // Conflicting stale ticket targeting sector 0 (already owned by `ticket_a`) is rejected!
+        let stale_conflict = CasTicket {
+            blake3_256: [0x99u8; 32],
+            byte_len: SECTOR_SIZE as u32,
+            start_sector: 0,
+        };
+        assert!(!rec.register_recovered_ticket_lazy(&stale_conflict));
+        assert!(rec.contains_ticket(&ticket_a));
+        // Out-of-bounds ticket is rejected!
+        let oob_ticket = CasTicket {
+            blake3_256: [0x77u8; 32],
+            byte_len: SECTOR_SIZE as u32,
+            start_sector: 16,
+        };
+        assert!(!rec.register_recovered_ticket_lazy(&oob_ticket));
+
+        // Before verification, `lookup_existing` must not return unverified entries.
+        assert_eq!(rec.lookup_existing(&blob_a), None);
+
+        // `get_blob_into` lazily verifies BLAKE3 on read and promotes `verified_on_disk = true`!
+        let mut out_a = vec![0u8; SECTOR_SIZE];
+        rec.get_blob_into(&mut sim, &mut pool, &ticket_a, &mut out_a)
+            .unwrap();
+        assert_eq!(out_a, blob_a);
+        assert_eq!(rec.lookup_existing(&blob_a), Some(ticket_a));
+
+        // Corrupt sector 1 (`ticket_b`) on disk: lazy read catches corruption, and lazy dedup
+        // evicts stale entry and writes fresh bytes cleanly!
+        sim.corrupt_sector_byte(cas_file, 1, 500, 0xFF);
+        let mut out_b = vec![0u8; SECTOR_SIZE];
+        assert!(rec
+            .get_blob_into(&mut sim, &mut pool, &ticket_b, &mut out_b)
+            .is_err());
+        let (new_tb, rewrote_b) = rec
+            .put_blob_tracked_with_gc(&mut sim, &mut pool, &blob_b, |_, _, _| {})
+            .unwrap();
+        assert!(rewrote_b);
+        rec.get_blob_into(&mut sim, &mut pool, &new_tb, &mut out_b)
+            .unwrap();
+        assert_eq!(out_b, blob_b);
+    }
 }

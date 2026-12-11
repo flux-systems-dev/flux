@@ -3,12 +3,13 @@
 //! - Action times come from Temporal's schedule-spec model (`schedule_spec.rs`): every cron
 //!   string, calendar and interval is compiled into structured calendars and intervals, and all
 //!   of a spec's entries are a union, minus its excludes, inside `start_time..=end_time`.
-//! - `CronSpec` (`croner` + `chrono_tz`) evaluates workflow-level `cron_schedule` strings, and
-//!   the few stored schedule strings that only the cron library can express.
+//! - `CronSpec` (`schedule_spec` + `jiff`) evaluates workflow-level `cron_schedule` strings, and
+//!   the few stored schedule strings using Quartz `L`/`W`/`#` extensions.
 //! - Generates collision-free 128-bit random hex `schedule_id`s via `getrandom`.
 //! - Enforces tenant auth/quota/payload limits on every scheduled run (`created_by_tenant`).
 //! - Never wipes `flux.schedules.json` on read/parse error (quarantines corrupt file & latches error).
-//! - Persists to temp file + `fsync` + atomic `rename` *before* mutating in-memory state.
+//! - Persists single-row atomic transactions to SQLite WAL (`flux.schedules.db`) *before* mutating
+//!   in-memory O(1)/O(log N) indexes, with seamless one-time migration from `flux.schedules.json`.
 //! - Uses deterministic `{prefix}-{scheduled_ms}` workflow IDs & request IDs, zero-drift interval
 //!   advancement, exponential retry backoff on transient errors, and Shard-0 leader replication.
 
@@ -24,21 +25,26 @@ use crate::temporal_proto::{
 use crate::single_node_auth::{AuthScope, BillableActionGuard, SingleNodeAuth};
 use crate::visibility::{vis_now_ms, VisibilityEngine};
 use base64::Engine as _;
-use chrono::{DateTime, Datelike, TimeZone, Utc};
-use chrono_tz::Tz;
-use croner::Cron;
+use jiff::fmt::temporal::DateTimePrinter;
+use jiff::tz::{AmbiguousOffset, TimeZone};
+use jiff::Timestamp;
 use flux_proto::temporal::api::schedule::v1 as sched_v1;
 use prost::Message;
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::fs::File;
-use std::io::Write;
+use std::ops::Bound;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 pub const SCHEDULES_FILENAME: &str = "flux.schedules.json";
+pub const SCHEDULES_DB_FILENAME: &str = "flux.schedules.db";
+pub const DEFAULT_MAX_SCHEDULES_PER_NAMESPACE: usize = 100_000;
+const MAX_TICK_DISPATCH_BATCH: usize = 256;
 const MAX_RECENT_RUNS: usize = 15;
 const MAX_RETRY_BACKOFF_MS: u64 = 60_000;
 /// Temporal's defaults for `SchedulePolicies.catchup_window`.
@@ -46,6 +52,51 @@ pub(crate) const DEFAULT_CATCHUP_WINDOW_MS: u64 = 365 * 24 * 3_600 * 1_000;
 pub(crate) const MIN_CATCHUP_WINDOW_MS: u64 = 10_000;
 const COMPUTE_LIMIT_MESSAGE: &str =
     "schedule spec next-time search exceeded the compute iteration limit";
+
+/// Configurable per-namespace schedule limit (`FLUX_MAX_SCHEDULES_PER_NAMESPACE`).
+/// Defaults to `100_000`; `0` means unlimited (`usize::MAX`).
+pub fn max_schedules_per_namespace() -> usize {
+    match std::env::var("FLUX_MAX_SCHEDULES_PER_NAMESPACE") {
+        Ok(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                DEFAULT_MAX_SCHEDULES_PER_NAMESPACE
+            } else if let Ok(v) = trimmed.parse::<usize>() {
+                if v == 0 {
+                    usize::MAX
+                } else {
+                    v
+                }
+            } else {
+                DEFAULT_MAX_SCHEDULES_PER_NAMESPACE
+            }
+        }
+        Err(_) => DEFAULT_MAX_SCHEDULES_PER_NAMESPACE,
+    }
+}
+
+/// Incremental single-schedule replication frame for Raft `MetaJournal` delta replication.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ScheduleDelta {
+    Upsert {
+        version: u64,
+        item_json: Vec<u8>,
+    },
+    Delete {
+        version: u64,
+        namespace: String,
+        schedule_id: String,
+    },
+}
+
+impl ScheduleDelta {
+    #[inline]
+    pub fn version(&self) -> u64 {
+        match self {
+            Self::Upsert { version, .. } | Self::Delete { version, .. } => *version,
+        }
+    }
+}
 
 fn is_zero(n: &u64) -> bool {
     *n == 0
@@ -438,11 +489,14 @@ fn split_inline_tz_prefix(raw: &str) -> (Option<&str>, &str) {
     (None, trimmed)
 }
 
-fn max_days_in_month(month: u8) -> u8 {
+fn days_in_calendar_month(year: i32, month: u8) -> u8 {
     match month {
         1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
         4 | 6 | 9 | 11 => 30,
-        2 => 29,
+        2 => {
+            let is_leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+            if is_leap { 29 } else { 28 }
+        }
         _ => 31,
     }
 }
@@ -517,27 +571,480 @@ impl YearFilter {
         }
         (min_yr.max(1970)..=self.max_yr).find(|&y| self.matches(y))
     }
+}
 
-    fn matching_years(&self) -> Vec<i32> {
-        (1970..=self.max_yr).filter(|&y| self.matches(y)).collect()
+fn expand_cron_nickname(expr: &str) -> Option<&'static str> {
+    match expr.to_ascii_lowercase().as_str() {
+        "@yearly" | "@annually" => Some("0 0 1 1 *"),
+        "@monthly" => Some("0 0 1 * *"),
+        "@weekly" => Some("0 0 * * 0"),
+        "@daily" | "@midnight" => Some("0 0 * * *"),
+        "@hourly" => Some("0 * * * *"),
+        _ => None,
+    }
+}
+
+fn parse_named_month(tok: &str) -> Option<u8> {
+    match tok.to_ascii_uppercase().as_str() {
+        "JAN" => Some(1),
+        "FEB" => Some(2),
+        "MAR" => Some(3),
+        "APR" => Some(4),
+        "MAY" => Some(5),
+        "JUN" => Some(6),
+        "JUL" => Some(7),
+        "AUG" => Some(8),
+        "SEP" => Some(9),
+        "OCT" => Some(10),
+        "NOV" => Some(11),
+        "DEC" => Some(12),
+        _ => None,
+    }
+}
+
+fn parse_named_weekday(tok: &str) -> Option<u8> {
+    match tok.to_ascii_uppercase().as_str() {
+        "SUN" => Some(0),
+        "MON" => Some(1),
+        "TUE" => Some(2),
+        "WED" => Some(3),
+        "THU" => Some(4),
+        "FRI" => Some(5),
+        "SAT" => Some(6),
+        _ => None,
+    }
+}
+
+fn parse_cron_atom(tok: &str, min: u8, max: u8, names: Option<fn(&str) -> Option<u8>>) -> Result<u8, String> {
+    let v = if let Some(lookup) = names {
+        lookup(tok).or_else(|| tok.parse::<u8>().ok())
+    } else {
+        tok.parse::<u8>().ok()
+    }
+    .ok_or_else(|| format!("invalid cron value '{tok}'"))?;
+    if v < min || v > max {
+        return Err(format!("cron value '{tok}' out of range {min}..={max}"));
+    }
+    Ok(v)
+}
+
+fn parse_cron_bits(
+    field: &str,
+    min: u8,
+    max: u8,
+    names: Option<fn(&str) -> Option<u8>>,
+) -> Result<u64, String> {
+    let mut bits = 0u64;
+    for part in field.split(',') {
+        let (base, step) = if let Some((b, s)) = part.split_once('/') {
+            let st: u8 = s
+                .parse()
+                .map_err(|_| format!("invalid cron step '{s}' in '{field}'"))?;
+            if st == 0 {
+                return Err(format!("cron step must be > 0 in '{field}'"));
+            }
+            (b, st)
+        } else {
+            (part, 1)
+        };
+        let (start, end) = if base == "*" || base == "?" {
+            (min, max)
+        } else if let Some((a, b)) = base.split_once('-') {
+            let s = parse_cron_atom(a, min, max, names)?;
+            let e = parse_cron_atom(b, min, max, names)?;
+            if e < s {
+                return Err(format!("invalid cron range '{base}'"));
+            }
+            (s, e)
+        } else {
+            let v = parse_cron_atom(base, min, max, names)?;
+            if part.contains('/') {
+                (v, max)
+            } else {
+                (v, v)
+            }
+        };
+        let mut cur = start;
+        while cur <= end {
+            bits |= 1u64 << cur;
+            match cur.checked_add(step) {
+                Some(next) => cur = next,
+                None => break,
+            }
+        }
+    }
+    if bits == 0 {
+        return Err(format!("empty cron field '{field}'"));
+    }
+    Ok(bits)
+}
+
+#[derive(Clone, Debug)]
+enum QuartzDom {
+    Any,
+    Bits(u64),
+    LastDay { offset: u8 },
+    LastWeekday,
+    NearestWeekday(u8),
+}
+
+#[derive(Clone, Debug)]
+enum QuartzDow {
+    Any,
+    Bits(u64),
+    LastOfMonth(u8),
+    NthOfMonth { weekday: u8, nth: u8 },
+}
+
+/// Pure-`jiff` evaluator for Quartz cron extensions (`L`, `LW`, `L-n`, `nW`, `dL`, `d#n`, `d#L`).
+#[derive(Clone, Debug)]
+struct QuartzCron {
+    second: u64,
+    minute: u64,
+    hour: u64,
+    month: u64,
+    dom: QuartzDom,
+    dow: QuartzDow,
+    year_filter: Option<YearFilter>,
+    tz: TimeZone,
+}
+
+impl QuartzCron {
+    #[allow(clippy::too_many_arguments)]
+    fn parse(
+        sec: &str,
+        min: &str,
+        hr: &str,
+        dom: &str,
+        mon: &str,
+        dow: &str,
+        year_filter: Option<YearFilter>,
+        tz: TimeZone,
+    ) -> Result<Self, String> {
+        let second = parse_cron_bits(sec, 0, 59, None)?;
+        let minute = parse_cron_bits(min, 0, 59, None)?;
+        let hour = parse_cron_bits(hr, 0, 23, None)?;
+        let month = parse_cron_bits(mon, 1, 12, Some(parse_named_month))?;
+
+        let dom_up = dom.to_ascii_uppercase();
+        let dom_matcher = if dom_up == "*" || dom_up == "?" {
+            QuartzDom::Any
+        } else if dom_up == "L" {
+            QuartzDom::LastDay { offset: 0 }
+        } else if dom_up == "LW" {
+            QuartzDom::LastWeekday
+        } else if let Some(off) = dom_up.strip_prefix("L-") {
+            let n: u8 = off
+                .parse()
+                .map_err(|_| format!("invalid day-of-month offset '{dom}'"))?;
+            if n == 0 || n > 30 {
+                return Err(format!("day-of-month offset out of range '{dom}'"));
+            }
+            QuartzDom::LastDay { offset: n }
+        } else if let Some(num) = dom_up.strip_suffix('W') {
+            let n: u8 = num
+                .parse()
+                .map_err(|_| format!("invalid nearest-weekday '{dom}'"))?;
+            if n == 0 || n > 31 {
+                return Err(format!("nearest-weekday out of range '{dom}'"));
+            }
+            QuartzDom::NearestWeekday(n)
+        } else {
+            QuartzDom::Bits(parse_cron_bits(dom, 1, 31, None)?)
+        };
+
+        let dow_up = dow.to_ascii_uppercase();
+        let dow_matcher = if dow_up == "*" || dow_up == "?" {
+            QuartzDow::Any
+        } else if let Some((day_tok, nth_tok)) = dow_up.split_once('#') {
+            let mut wd = parse_cron_atom(day_tok, 0, 7, Some(parse_named_weekday))?;
+            if wd == 7 {
+                wd = 0;
+            }
+            if nth_tok == "L" {
+                QuartzDow::LastOfMonth(wd)
+            } else {
+                let nth: u8 = nth_tok
+                    .parse()
+                    .map_err(|_| format!("invalid nth weekday '{dow}'"))?;
+                if !(1..=5).contains(&nth) {
+                    return Err(format!("nth weekday out of range '{dow}'"));
+                }
+                QuartzDow::NthOfMonth { weekday: wd, nth }
+            }
+        } else if let Some(day_tok) = dow_up.strip_suffix('L') {
+            let mut wd = parse_cron_atom(day_tok, 0, 7, Some(parse_named_weekday))?;
+            if wd == 7 {
+                wd = 0;
+            }
+            QuartzDow::LastOfMonth(wd)
+        } else {
+            let mut bits = parse_cron_bits(dow, 0, 7, Some(parse_named_weekday))?;
+            if bits & (1u64 << 7) != 0 {
+                bits = (bits & !(1u64 << 7)) | 1u64;
+            }
+            QuartzDow::Bits(bits)
+        };
+
+        Ok(Self {
+            second,
+            minute,
+            hour,
+            month,
+            dom: dom_matcher,
+            dow: dow_matcher,
+            year_filter,
+            tz,
+        })
+    }
+
+    fn day_matches(&self, year: i32, month: u8, day: u8, dim: u8) -> bool {
+        let Ok(date) = jiff::civil::Date::new(year as i16, month as i8, day as i8) else {
+            return false;
+        };
+        let wd = date.weekday().to_sunday_zero_offset() as u8;
+
+        let dom_ok = match self.dom {
+            QuartzDom::Any => true,
+            QuartzDom::Bits(b) => b & (1u64 << day) != 0,
+            QuartzDom::LastDay { offset } => dim > offset && day == dim - offset,
+            QuartzDom::LastWeekday => {
+                let Ok(last_date) = jiff::civil::Date::new(year as i16, month as i8, dim as i8)
+                else {
+                    return false;
+                };
+                let target = match last_date.weekday().to_sunday_zero_offset() {
+                    6 => dim.saturating_sub(1), // Saturday -> Friday
+                    0 => dim.saturating_sub(2), // Sunday -> Friday
+                    _ => dim,
+                };
+                day == target
+            }
+            QuartzDom::NearestWeekday(n) => {
+                let clamped = n.min(dim);
+                let Ok(ref_date) = jiff::civil::Date::new(year as i16, month as i8, clamped as i8)
+                else {
+                    return false;
+                };
+                let target = match ref_date.weekday().to_sunday_zero_offset() {
+                    6 => {
+                        if clamped > 1 {
+                            clamped - 1
+                        } else {
+                            clamped + 2
+                        }
+                    }
+                    0 => {
+                        if clamped < dim {
+                            clamped + 1
+                        } else {
+                            clamped - 2
+                        }
+                    }
+                    _ => clamped,
+                };
+                day == target
+            }
+        };
+
+        let dow_ok = match self.dow {
+            QuartzDow::Any => true,
+            QuartzDow::Bits(b) => b & (1u64 << wd) != 0,
+            QuartzDow::LastOfMonth(target_wd) => wd == target_wd && day + 7 > dim,
+            QuartzDow::NthOfMonth { weekday, nth } => wd == weekday && (day - 1) / 7 + 1 == nth,
+        };
+
+        dom_ok && dow_ok
+    }
+
+    #[inline]
+    fn next_bit(bits: u64, from: u8, limit: u8) -> Option<u8> {
+        if from > limit {
+            return None;
+        }
+        let masked = bits >> from;
+        if masked == 0 {
+            return None;
+        }
+        let next = from + masked.trailing_zeros() as u8;
+        (next <= limit).then_some(next)
+    }
+
+    fn next_after_ms(&self, after_ms: u64) -> Option<u64> {
+        let start_sec = (after_ms / 1_000) as i64 + 1;
+        let start_dt = self.tz.to_datetime(Timestamp::from_second(start_sec).ok()?);
+        let max_yr = self
+            .year_filter
+            .as_ref()
+            .map_or(2100, |yf| yf.max_yr.min(2999));
+
+        let mut y = i32::from(start_dt.year());
+        let mut mo = start_dt.month() as u8;
+        let mut d = start_dt.day() as u8;
+        let mut h = start_dt.hour() as u8;
+        let mut m = start_dt.minute() as u8;
+        let mut s = start_dt.second() as u8;
+
+        while y <= max_yr {
+            if let Some(ref yf) = self.year_filter {
+                if !yf.matches(y) {
+                    y = yf.next_matching_year_from(y.saturating_add(1))?;
+                    (mo, d, h, m, s) = (1, 1, 0, 0, 0);
+                    continue;
+                }
+            }
+            let Some(next_mo) = Self::next_bit(self.month, mo, 12) else {
+                y += 1;
+                (mo, d, h, m, s) = (1, 1, 0, 0, 0);
+                continue;
+            };
+            if next_mo != mo {
+                (mo, d, h, m, s) = (next_mo, 1, 0, 0, 0);
+            }
+
+            let dim = days_in_calendar_month(y, mo);
+            let mut found_day = None;
+            for cand_d in d..=dim {
+                if self.day_matches(y, mo, cand_d, dim) {
+                    found_day = Some(cand_d);
+                    break;
+                }
+            }
+            let Some(next_d) = found_day else {
+                mo += 1;
+                if mo > 12 {
+                    y += 1;
+                    mo = 1;
+                }
+                (d, h, m, s) = (1, 0, 0, 0);
+                continue;
+            };
+            if next_d != d {
+                (d, h, m, s) = (next_d, 0, 0, 0);
+            }
+
+            let Some(next_h) = Self::next_bit(self.hour, h, 23) else {
+                d += 1;
+                if d > dim {
+                    mo += 1;
+                    if mo > 12 {
+                        y += 1;
+                        mo = 1;
+                    }
+                    d = 1;
+                }
+                (h, m, s) = (0, 0, 0);
+                continue;
+            };
+            if next_h != h {
+                (h, m, s) = (next_h, 0, 0);
+            }
+
+            let Some(next_m) = Self::next_bit(self.minute, m, 59) else {
+                h += 1;
+                if h >= 24 {
+                    d += 1;
+                    if d > dim {
+                        mo += 1;
+                        if mo > 12 {
+                            y += 1;
+                            mo = 1;
+                        }
+                        d = 1;
+                    }
+                    h = 0;
+                }
+                (m, s) = (0, 0);
+                continue;
+            };
+            if next_m != m {
+                (m, s) = (next_m, 0);
+            }
+
+            let Some(next_s) = Self::next_bit(self.second, s, 59) else {
+                m += 1;
+                if m >= 60 {
+                    h += 1;
+                    m = 0;
+                    if h >= 24 {
+                        d += 1;
+                        h = 0;
+                        if d > dim {
+                            mo += 1;
+                            d = 1;
+                            if mo > 12 {
+                                y += 1;
+                                mo = 1;
+                            }
+                        }
+                    }
+                }
+                s = 0;
+                continue;
+            };
+            s = next_s;
+
+            let civil = jiff::civil::date(y as i16, mo as i8, d as i8).at(
+                h as i8,
+                m as i8,
+                s as i8,
+                0,
+            );
+            let amb = self.tz.to_ambiguous_zoned_datetime(civil);
+            if matches!(amb.offset(), AmbiguousOffset::Gap { .. }) {
+                h += 1;
+                if h >= 24 {
+                    d += 1;
+                    h = 0;
+                    if d > dim {
+                        mo += 1;
+                        d = 1;
+                        if mo > 12 {
+                            y += 1;
+                            mo = 1;
+                        }
+                    }
+                }
+                (m, s) = (0, 0);
+                continue;
+            }
+            let cand_zdt = amb.clone().earlier().ok()?;
+            let mut cand_ms = cand_zdt.timestamp().as_millisecond();
+            if cand_ms <= after_ms as i64 {
+                if let Ok(later_zdt) = amb.later() {
+                    let later_ms = later_zdt.timestamp().as_millisecond();
+                    if later_ms > after_ms as i64 {
+                        cand_ms = later_ms;
+                    }
+                }
+            }
+            if cand_ms > after_ms as i64 && cand_ms > 0 {
+                return Some(cand_ms as u64);
+            }
+            s += 1;
+            if s >= 60 {
+                m += 1;
+                s = 0;
+            }
+        }
+        None
     }
 }
 
 #[derive(Clone, Debug)]
 enum CronInner {
-    Pattern {
-        cron: Box<Cron>,
-        year_filter: Option<YearFilter>,
-    },
+    Compiled(Box<CompiledSpec>),
+    Quartz(Box<QuartzCron>),
     IntervalMs(u64),
 }
 
-/// Timezone-aware Cron wrapper backed by `croner::Cron` + `chrono_tz::Tz` (plus Temporal `@every <dur>`
-/// and 6/7-field Temporal year constraints such as `"30 9 * * * 2030"`).
+/// Timezone-aware Cron wrapper backed by `schedule_spec::CompiledSpec` + `jiff::tz::TimeZone`
+/// (plus Temporal `@every <dur>`, 6/7-field Temporal year constraints such as `"30 9 * * * 2030"`,
+/// and Quartz `L`/`W`/`#` extensions).
 #[derive(Clone, Debug)]
 pub struct CronSpec {
     inner: CronInner,
-    tz: Tz,
+    tz: TimeZone,
 }
 
 impl CronSpec {
@@ -555,8 +1062,7 @@ impl CronSpec {
             .filter(|s| !s.is_empty())
             .or(inline_tz)
             .unwrap_or("UTC");
-        let tz: Tz = tz_name
-            .parse()
+        let tz = TimeZone::get(tz_name)
             .map_err(|_| format!("invalid IANA timezone '{tz_name}'"))?;
 
         if expr.to_ascii_lowercase().starts_with("@every ") {
@@ -567,176 +1073,183 @@ impl CronSpec {
             });
         }
 
-        // Strict lexical validation (`V3-C1`): reject empty comma list items or malformed tokens
-        // before `croner` can construct an all-zero bitset that scans 3,000 years second-by-second.
-        let raw_fields: Vec<&str> = expr.split_whitespace().collect();
-        let mut year_filter: Option<YearFilter> = None;
-        let mut croner_expr = expr.to_string();
-        if !expr.starts_with('@') {
-            if raw_fields.len() < 5 || raw_fields.len() > 7 {
+        let expanded = if expr.starts_with('@') {
+            expand_cron_nickname(expr)
+                .ok_or_else(|| format!("invalid cron expression '{raw}': unknown alias '{expr}'"))?
+        } else {
+            expr
+        };
+
+        // Strict lexical validation (`V3-C1`): reject empty comma list items or malformed tokens.
+        let raw_fields: Vec<&str> = expanded.split_whitespace().collect();
+        if raw_fields.len() < 5 || raw_fields.len() > 7 {
+            return Err(format!(
+                "invalid cron expression '{raw}': expected 5, 6, or 7 fields, got {}",
+                raw_fields.len()
+            ));
+        }
+        for f in &raw_fields {
+            if f.is_empty()
+                || f.starts_with(',')
+                || f.ends_with(',')
+                || f.contains(",,")
+                || f.starts_with('/')
+                || f.ends_with('/')
+                || f.starts_with('-')
+                || f.ends_with('-')
+            {
                 return Err(format!(
-                    "invalid cron expression '{raw}': expected 5, 6, or 7 fields, got {}",
-                    raw_fields.len()
+                    "invalid cron expression '{raw}': malformed field '{f}'"
                 ));
             }
-            for f in &raw_fields {
-                if f.is_empty()
-                    || f.starts_with(',')
-                    || f.ends_with(',')
-                    || f.contains(",,")
-                    || f.starts_with('/')
-                    || f.ends_with('/')
-                    || f.starts_with('-')
-                    || f.ends_with('-')
+            for item in f.split(',') {
+                if item.is_empty()
+                    || item.starts_with('/')
+                    || item.ends_with('/')
+                    || item.starts_with('-')
+                    || item.ends_with('-')
                 {
                     return Err(format!(
-                        "invalid cron expression '{raw}': malformed field '{f}'"
+                        "invalid cron expression '{raw}': malformed list item '{item}' in '{f}'"
                     ));
                 }
-                for item in f.split(',') {
-                    if item.is_empty()
-                        || item.starts_with('/')
-                        || item.ends_with('/')
-                        || item.starts_with('-')
-                        || item.ends_with('-')
-                    {
-                        return Err(format!(
-                            "invalid cron expression '{raw}': malformed list item '{item}' in '{f}'"
-                        ));
-                    }
-                }
             }
-            if raw_fields.len() == 6 {
+        }
+
+        let (sec, min, hr, dom, mon, dow, year_str, year_filter) = match raw_fields.len() {
+            5 => (
+                "0",
+                raw_fields[0],
+                raw_fields[1],
+                raw_fields[2],
+                raw_fields[3],
+                raw_fields[4],
+                None,
+                None,
+            ),
+            6 => {
                 if let Some(yf) = YearFilter::parse_token(raw_fields[5]) {
                     // Temporal 6-field cron with trailing 4-digit year: `min hr dom mon dow year` (`sec = 0`).
-                    croner_expr = raw_fields[..5].join(" ");
-                    year_filter = Some(yf);
+                    (
+                        "0",
+                        raw_fields[0],
+                        raw_fields[1],
+                        raw_fields[2],
+                        raw_fields[3],
+                        raw_fields[4],
+                        Some(raw_fields[5]),
+                        Some(yf),
+                    )
+                } else {
+                    // Legacy 6-field cron with leading seconds: `sec min hr dom mon dow`.
+                    (
+                        raw_fields[0],
+                        raw_fields[1],
+                        raw_fields[2],
+                        raw_fields[3],
+                        raw_fields[4],
+                        raw_fields[5],
+                        None,
+                        None,
+                    )
                 }
-            } else if raw_fields.len() == 7 {
+            }
+            7 => {
                 let Some(yf) = YearFilter::parse_token(raw_fields[6]) else {
                     return Err(format!(
                         "invalid 7-field cron expression '{raw}': invalid year field '{}'",
                         raw_fields[6]
                     ));
                 };
-                croner_expr = raw_fields[..6].join(" ");
-                year_filter = Some(yf);
+                (
+                    raw_fields[0],
+                    raw_fields[1],
+                    raw_fields[2],
+                    raw_fields[3],
+                    raw_fields[4],
+                    raw_fields[5],
+                    Some(raw_fields[6]),
+                    Some(yf),
+                )
             }
-        }
+            _ => unreachable!(),
+        };
 
-        let mut builder = Cron::new(&croner_expr);
-        builder.pattern.with_seconds_optional = true;
-        let cron = builder
-            .parse()
-            .map_err(|e| format!("invalid cron expression '{raw}': {e}"))?;
+        let dom_has_quartz = dom
+            .bytes()
+            .any(|b| matches!(b.to_ascii_uppercase(), b'L' | b'W'));
+        let dow_has_quartz = dow.contains('#')
+            || dow
+                .bytes()
+                .last()
+                .is_some_and(|b| b.eq_ignore_ascii_case(&b'L'));
+        let year_outside_temporal = year_filter.as_ref().is_some_and(|yf| {
+            yf.ranges.iter().any(|&(s, e, _)| {
+                s < crate::schedule_spec::MIN_CALENDAR_YEAR
+                    || e > crate::schedule_spec::MAX_CALENDAR_YEAR
+            })
+        });
 
-        // O(1) bitset non-emptiness check across every time unit (`V3-C1`):
-        // Guarantees `find_next_occurrence` can NEVER walk across empty second/minute/hour/month/day sets!
-        if !(0..60).any(|s| cron.pattern.second_match(s).unwrap_or(false)) {
-            return Err(format!("invalid cron expression '{raw}': no matching second"));
-        }
-        if !(0..60).any(|m| cron.pattern.minute_match(m).unwrap_or(false)) {
-            return Err(format!("invalid cron expression '{raw}': no matching minute"));
-        }
-        if !(0..24).any(|h| cron.pattern.hour_match(h).unwrap_or(false)) {
-            return Err(format!("invalid cron expression '{raw}': no matching hour"));
-        }
-        if !(1..=12).any(|mo| cron.pattern.month_match(mo).unwrap_or(false)) {
-            return Err(format!("invalid cron expression '{raw}': no matching month"));
-        }
-
-        let years_to_check: Vec<i32> = if let Some(ref yf) = year_filter {
-            yf.matching_years()
+        let inner = if dom_has_quartz || dow_has_quartz || year_outside_temporal {
+            let qc = QuartzCron::parse(sec, min, hr, dom, mon, dow, year_filter, tz.clone())
+                .map_err(|e| format!("invalid cron expression '{raw}': {e}"))?;
+            CronInner::Quartz(Box::new(qc))
         } else {
-            (2025i32..=2032i32).collect()
-        };
-        let mut any_valid_date = false;
-        'yr: for yr in years_to_check {
-            let is_leap = (yr % 4 == 0 && yr % 100 != 0) || (yr % 400 == 0);
-            for m in 1u8..=12u8 {
-                if !cron.pattern.month_match(m as u32).unwrap_or(false) {
-                    continue;
-                }
-                let max_d = if m == 2 && !is_leap {
-                    28
+            let norm_q = |s: &str| {
+                if s == "?" {
+                    "*".to_string()
                 } else {
-                    max_days_in_month(m)
-                };
-                for d in 1u8..=max_d {
-                    if cron.pattern.day_match(yr, m as u32, d as u32).unwrap_or(false) {
-                        any_valid_date = true;
-                        break 'yr;
-                    }
+                    s.to_string()
                 }
-            }
-        }
-        if !any_valid_date {
-            return Err(format!(
-                "impossible calendar date in cron expression '{raw}' (never fires within valid calendar bounds)"
-            ));
-        }
-
-        let spec = Self {
-            inner: CronInner::Pattern {
-                cron: Box::new(cron),
-                year_filter,
-            },
-            tz,
+            };
+            let cal = sched_v1::CalendarSpec {
+                second: sec.to_string(),
+                minute: min.to_string(),
+                hour: hr.to_string(),
+                day_of_month: norm_q(dom),
+                month: mon.to_string(),
+                year: year_str.unwrap_or_default().to_string(),
+                day_of_week: norm_q(dow),
+                comment: String::new(),
+            };
+            let sched_spec = sched_v1::ScheduleSpec {
+                calendar: vec![cal],
+                timezone_name: if tz_name == "UTC" {
+                    String::new()
+                } else {
+                    tz_name.to_string()
+                },
+                ..Default::default()
+            };
+            let compiled = CompiledSpec::new(&sched_spec)
+                .map_err(|e| format!("invalid cron expression '{raw}': {e}"))?;
+            CronInner::Compiled(Box::new(compiled))
         };
+
+        let spec = Self { inner, tz };
         if spec.next_after_ms(0).is_none() {
             return Err(format!(
-                "cron expression '{raw}' never fires within valid calendar bounds"
+                "impossible calendar date in cron expression '{raw}' (never fires within valid calendar bounds)"
             ));
         }
         Ok(spec)
     }
 
     #[inline]
-    pub fn timezone(&self) -> Tz {
-        self.tz
+    pub fn timezone(&self) -> &TimeZone {
+        &self.tz
     }
 
     /// Compute the next occurrence strictly after `after_ms` in the configured IANA timezone.
     pub fn next_after_ms(&self, after_ms: u64) -> Option<u64> {
         match &self.inner {
             CronInner::IntervalMs(iv) => Some(after_ms.saturating_add(*iv)),
-            CronInner::Pattern { cron, year_filter } => {
-                let secs = (after_ms / 1000) as i64;
-                let nsecs = ((after_ms % 1000) * 1_000_000) as u32;
-                let utc_dt: DateTime<Utc> = DateTime::from_timestamp(secs, nsecs)?;
-                let mut cursor_dt: DateTime<Tz> = utc_dt.with_timezone(&self.tz);
-                if let Some(yf) = year_filter {
-                    loop {
-                        let cand = cron.find_next_occurrence(&cursor_dt, false).ok()?;
-                        let yr = cand.year();
-                        if yr > yf.max_yr || yr >= 4999 {
-                            return None;
-                        }
-                        if yf.matches(yr) {
-                            let next_ms = cand.timestamp_millis();
-                            return (next_ms >= 0).then_some(next_ms as u64);
-                        }
-                        let next_yr = yf.next_matching_year_from(yr.saturating_add(1))?;
-                        let start_of_next_yr = self
-                            .tz
-                            .with_ymd_and_hms(next_yr, 1, 1, 0, 0, 0)
-                            .earliest()
-                            .or_else(|| {
-                                self.tz
-                                    .with_ymd_and_hms(next_yr, 1, 1, 1, 0, 0)
-                                    .earliest()
-                            })?;
-                        cursor_dt = start_of_next_yr - chrono::Duration::seconds(1);
-                    }
-                } else {
-                    let next_dt = cron.find_next_occurrence(&cursor_dt, false).ok()?;
-                    if next_dt.year() >= 4999 {
-                        return None;
-                    }
-                    let next_ms = next_dt.timestamp_millis();
-                    (next_ms > 0).then_some(next_ms as u64)
-                }
+            CronInner::Compiled(spec) => {
+                let after_i64 = i64::try_from(after_ms).ok()?;
+                let next = spec.get_next_time("", after_i64).ok()??;
+                (next.nominal_ms > 0).then_some(next.nominal_ms as u64)
             }
+            CronInner::Quartz(qc) => qc.next_after_ms(after_ms),
         }
     }
 }
@@ -1121,9 +1634,12 @@ fn scheduled_search_attributes(
         data: json.into_bytes(),
         ..Default::default()
     };
-    let nominal_second = DateTime::<Utc>::from_timestamp((nominal_ms / 1_000) as i64, 0)
-        .unwrap_or_default()
-        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let nominal_second = DateTimePrinter::new()
+        .precision(Some(0))
+        .timestamp_to_string(
+            &Timestamp::from_second((nominal_ms / 1_000) as i64)
+                .unwrap_or(Timestamp::UNIX_EPOCH),
+        );
     let mut attributes = action_attributes.unwrap_or_default();
     attributes.indexed_fields.insert(
         "TemporalScheduledStartTime".to_string(),
@@ -1139,30 +1655,283 @@ fn scheduled_search_attributes(
     attributes
 }
 
-fn write_snapshot_atomic(path: &Path, snapshot: &[ScheduleItem]) -> std::io::Result<Vec<u8>> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
+#[inline]
+fn due_index_key(item: &ScheduleItem) -> Option<(u64, String, String)> {
+    if item.paused || (item.limited_actions && item.remaining_actions <= 0) {
+        return None;
     }
-    let json_bytes = serde_json::to_vec_pretty(snapshot).map_err(std::io::Error::other)?;
-    static SCHED_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
-    let seq = SCHED_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = path.with_extension(format!("schedules.json.tmp.{seq}"));
-    {
-        let mut f = File::create(&tmp_path)?;
-        f.write_all(&json_bytes)?;
-        f.sync_all()?;
+    let next_ms = item.next_run_at_ms?;
+    let eff_ms = next_ms.max(item.retry_not_before_ms.unwrap_or(0));
+    Some((eff_ms, item.namespace.clone(), item.schedule_id.clone()))
+}
+
+#[inline]
+fn buffered_index_key(item: &ScheduleItem) -> Option<(u64, String, String)> {
+    if item.buffered_starts.is_empty() {
+        return None;
     }
-    if let Err(e) = std::fs::rename(&tmp_path, path) {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(e);
+    Some((
+        item.retry_not_before_ms.unwrap_or(0),
+        item.namespace.clone(),
+        item.schedule_id.clone(),
+    ))
+}
+
+#[derive(Default)]
+struct ScheduleState {
+    by_key: HashMap<(String, String), ScheduleItem>,
+    ns_counts: HashMap<String, usize>,
+    due_index: BTreeSet<(u64, String, String)>,
+    buffered_index: BTreeSet<(u64, String, String)>,
+}
+
+impl ScheduleState {
+    fn upsert(&mut self, item: ScheduleItem) {
+        let key = (item.namespace.clone(), item.schedule_id.clone());
+        if let Some(old) = self.by_key.remove(&key) {
+            if let Some(dk) = due_index_key(&old) {
+                self.due_index.remove(&dk);
+            }
+            if let Some(bk) = buffered_index_key(&old) {
+                self.buffered_index.remove(&bk);
+            }
+        } else {
+            *self.ns_counts.entry(item.namespace.clone()).or_insert(0) += 1;
+        }
+        if let Some(dk) = due_index_key(&item) {
+            self.due_index.insert(dk);
+        }
+        if let Some(bk) = buffered_index_key(&item) {
+            self.buffered_index.insert(bk);
+        }
+        self.by_key.insert(key, item);
     }
-    #[cfg(unix)]
-    if let Some(parent) = path.parent() {
-        if let Ok(dir_file) = File::open(parent) {
-            let _ = dir_file.sync_all();
+
+    fn remove(&mut self, namespace: &str, schedule_id: &str) -> Option<ScheduleItem> {
+        let key = (namespace.to_string(), schedule_id.to_string());
+        let old = self.by_key.remove(&key)?;
+        if let Some(dk) = due_index_key(&old) {
+            self.due_index.remove(&dk);
+        }
+        if let Some(bk) = buffered_index_key(&old) {
+            self.buffered_index.remove(&bk);
+        }
+        if let Some(cnt) = self.ns_counts.get_mut(&old.namespace) {
+            *cnt = cnt.saturating_sub(1);
+            if *cnt == 0 {
+                self.ns_counts.remove(&old.namespace);
+            }
+        }
+        Some(old)
+    }
+
+    fn replace_all(&mut self, items: Vec<ScheduleItem>) {
+        self.by_key.clear();
+        self.ns_counts.clear();
+        self.due_index.clear();
+        self.buffered_index.clear();
+        for item in items {
+            self.upsert(item);
         }
     }
-    Ok(json_bytes)
+
+    fn get_exact(&self, namespace: &str, schedule_id: &str) -> Option<&ScheduleItem> {
+        self.by_key
+            .get(&(namespace.to_string(), schedule_id.to_string()))
+    }
+
+    fn resolve_key(&self, namespace: &str, schedule_id: &str) -> Option<(String, String)> {
+        if namespace == "*" {
+            self.by_key
+                .keys()
+                .find(|(_, sid)| sid == schedule_id)
+                .cloned()
+        } else {
+            let k = (namespace.to_string(), schedule_id.to_string());
+            self.by_key.contains_key(&k).then_some(k)
+        }
+    }
+
+    fn count_namespace(&self, ns: &str) -> usize {
+        let trimmed = ns.trim();
+        if trimmed.is_empty() || trimmed == "*" {
+            self.by_key.len()
+        } else {
+            self.ns_counts.get(trimmed).copied().unwrap_or(0)
+        }
+    }
+}
+
+fn open_schedule_db_writer(path: &Path) -> Result<Connection, String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create schedule db dir '{}': {e}", parent.display()))?;
+    }
+    let conn = Connection::open(path)
+        .map_err(|e| format!("failed to open schedule sqlite '{}': {e}", path.display()))?;
+    conn.execute_batch(
+        "PRAGMA journal_mode = WAL;
+         PRAGMA synchronous = NORMAL;
+         PRAGMA journal_size_limit = 33554432;
+         PRAGMA wal_autocheckpoint = 1000;
+         PRAGMA busy_timeout = 5000;",
+    )
+    .map_err(|e| format!("failed to configure schedule sqlite '{}': {e}", path.display()))?;
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS schedules (
+             namespace TEXT NOT NULL,
+             schedule_id TEXT NOT NULL,
+             created_at_ms INTEGER NOT NULL,
+             next_run_at_ms INTEGER,
+             paused INTEGER NOT NULL DEFAULT 0,
+             item_json TEXT NOT NULL,
+             PRIMARY KEY (namespace, schedule_id)
+         ) WITHOUT ROWID;
+         CREATE INDEX IF NOT EXISTS idx_schedules_ns_created
+             ON schedules (namespace, created_at_ms DESC, schedule_id ASC);
+         CREATE TABLE IF NOT EXISTS schedule_meta (
+             k TEXT PRIMARY KEY,
+             v INTEGER NOT NULL
+         ) WITHOUT ROWID;",
+    )
+    .map_err(|e| format!("failed to initialize schedule sqlite schema '{}': {e}", path.display()))?;
+    Ok(conn)
+}
+
+fn open_schedule_db_reader(path: &Path) -> Result<Connection, String> {
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = Connection::open_with_flags(path, flags)
+        .map_err(|e| format!("failed to open schedule sqlite reader '{}': {e}", path.display()))?;
+    conn.execute_batch("PRAGMA busy_timeout = 5000;")
+        .map_err(|e| format!("failed to configure schedule sqlite reader '{}': {e}", path.display()))?;
+    Ok(conn)
+}
+
+fn sqlite_row_count(conn: &Connection) -> Result<i64, String> {
+    conn.query_row("SELECT COUNT(*) FROM schedules", [], |r| r.get(0))
+        .map_err(|e| format!("failed to count schedules table: {e}"))
+}
+
+fn sqlite_upsert_item(
+    conn: &mut Connection,
+    item: &ScheduleItem,
+    item_json: &str,
+    version: u64,
+) -> Result<(), String> {
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|e| format!("failed to begin schedule upsert tx: {e}"))?;
+    tx.execute(
+        "INSERT OR REPLACE INTO schedules
+             (namespace, schedule_id, created_at_ms, next_run_at_ms, paused, item_json)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![
+            item.namespace,
+            item.schedule_id,
+            item.created_at_ms as i64,
+            item.next_run_at_ms.map(|v| v as i64),
+            if item.paused { 1i64 } else { 0i64 },
+            item_json,
+        ],
+    )
+    .map_err(|e| format!("failed to upsert schedule row: {e}"))?;
+    tx.execute(
+        "INSERT OR REPLACE INTO schedule_meta (k, v) VALUES ('version', ?1)",
+        params![version as i64],
+    )
+    .map_err(|e| format!("failed to update schedule_meta version: {e}"))?;
+    tx.commit()
+        .map_err(|e| format!("failed to commit schedule upsert tx: {e}"))
+}
+
+fn sqlite_delete_item(
+    conn: &mut Connection,
+    namespace: &str,
+    schedule_id: &str,
+    version: u64,
+) -> Result<(), String> {
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|e| format!("failed to begin schedule delete tx: {e}"))?;
+    tx.execute(
+        "DELETE FROM schedules WHERE namespace = ?1 AND schedule_id = ?2",
+        params![namespace, schedule_id],
+    )
+    .map_err(|e| format!("failed to delete schedule row: {e}"))?;
+    tx.execute(
+        "INSERT OR REPLACE INTO schedule_meta (k, v) VALUES ('version', ?1)",
+        params![version as i64],
+    )
+    .map_err(|e| format!("failed to update schedule_meta version: {e}"))?;
+    tx.commit()
+        .map_err(|e| format!("failed to commit schedule delete tx: {e}"))
+}
+
+fn sqlite_replace_all(
+    conn: &mut Connection,
+    items: &[ScheduleItem],
+    version: u64,
+) -> Result<(), String> {
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|e| format!("failed to begin schedule bulk replace tx: {e}"))?;
+    tx.execute("DELETE FROM schedules", [])
+        .map_err(|e| format!("failed to clear schedules table: {e}"))?;
+    {
+        let mut stmt = tx
+            .prepare(
+                "INSERT OR REPLACE INTO schedules
+                     (namespace, schedule_id, created_at_ms, next_run_at_ms, paused, item_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            )
+            .map_err(|e| format!("failed to prepare schedule bulk insert: {e}"))?;
+        for item in items {
+            let item_json = serde_json::to_string(item)
+                .map_err(|e| format!("failed to serialize schedule '{}': {e}", item.schedule_id))?;
+            stmt.execute(params![
+                item.namespace,
+                item.schedule_id,
+                item.created_at_ms as i64,
+                item.next_run_at_ms.map(|v| v as i64),
+                if item.paused { 1i64 } else { 0i64 },
+                item_json,
+            ])
+            .map_err(|e| format!("failed to bulk-insert schedule '{}': {e}", item.schedule_id))?;
+        }
+    }
+    tx.execute(
+        "INSERT OR REPLACE INTO schedule_meta (k, v) VALUES ('version', ?1)",
+        params![version as i64],
+    )
+    .map_err(|e| format!("failed to update schedule_meta version: {e}"))?;
+    tx.commit()
+        .map_err(|e| format!("failed to commit schedule bulk replace tx: {e}"))
+}
+
+fn sqlite_load_all(conn: &Connection) -> Result<(Vec<ScheduleItem>, u64), String> {
+    let mut stmt = conn
+        .prepare("SELECT item_json FROM schedules")
+        .map_err(|e| format!("failed to prepare schedule load query: {e}"))?;
+    let rows = stmt
+        .query_map([], |r| r.get::<_, String>(0))
+        .map_err(|e| format!("failed to query schedules table: {e}"))?;
+    let mut items = Vec::new();
+    for row in rows {
+        let raw = row.map_err(|e| format!("failed to read schedule row: {e}"))?;
+        let item: ScheduleItem = serde_json::from_str(&raw)
+            .map_err(|e| format!("corrupt schedule row JSON in sqlite: {e}"))?;
+        items.push(item);
+    }
+    let ver_opt: Option<i64> = conn
+        .query_row(
+            "SELECT v FROM schedule_meta WHERE k = 'version'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| format!("failed to read schedule_meta version: {e}"))?;
+    let version = ver_opt.map(|v| v.max(0) as u64).unwrap_or(0);
+    Ok((items, version))
 }
 
 enum DispatchOutcome {
@@ -1174,9 +1943,10 @@ enum DispatchOutcome {
 }
 
 struct ScheduleInner {
-    items: RwLock<Vec<ScheduleItem>>,
-    persist_lock: std::sync::Mutex<()>,
-    persist_path: Option<PathBuf>,
+    state: RwLock<ScheduleState>,
+    writer_db: std::sync::Mutex<Option<Connection>>,
+    reader_db: Option<std::sync::Mutex<Connection>>,
+    db_path: Option<PathBuf>,
     load_error: RwLock<Option<String>>,
     sched_version: AtomicU64,
     shards: Vec<ShardEdgeHandle>,
@@ -1185,8 +1955,8 @@ struct ScheduleInner {
     visibility: VisibilityEngine,
     tenant_auth: RwLock<Option<SingleNodeAuth>>,
     client_cache: tokio::sync::Mutex<Option<FluxTemporalClient>>,
-    known_closed_runs: RwLock<std::collections::HashSet<(String, String, String)>>,
-    last_buffered_check_ms: RwLock<std::collections::HashMap<(String, String), u64>>,
+    known_closed_runs: RwLock<HashSet<(String, String, String)>>,
+    last_buffered_check_ms: RwLock<HashMap<(String, String), u64>>,
 }
 
 impl ScheduleInner {
@@ -1197,32 +1967,183 @@ impl ScheduleInner {
         Ok(())
     }
 
-    /// Atomically persists `candidate` to `<data_dir>/flux.schedules.json` (temp + fsync + rename)
-    /// **before** mutating `self.items` in memory (`codex 17`). Returns `(version, json_bytes)`.
-    fn commit_mutation<F, R>(&self, mutate: F) -> Result<(R, u64, Vec<u8>), String>
+    /// Atomically persists a single newly created schedule row to SQLite WAL *before* mutating
+    /// in-memory `ScheduleState`. Enforces both duplicate-ID and configurable per-namespace cap.
+    fn commit_insert(&self, item: ScheduleItem) -> Result<(ScheduleItem, ScheduleDelta), String> {
+        self.check_healthy_store()?;
+        let mut db_guard = self.writer_db.lock().unwrap_or_else(|e| e.into_inner());
+        {
+            let state = self.state.read().unwrap_or_else(|e| e.into_inner());
+            if state
+                .get_exact(&item.namespace, &item.schedule_id)
+                .is_some()
+            {
+                return Err(format!(
+                    "schedule '{}' already exists in namespace '{}'",
+                    item.schedule_id, item.namespace
+                ));
+            }
+            let limit = max_schedules_per_namespace();
+            let ns_count = state.ns_counts.get(&item.namespace).copied().unwrap_or(0);
+            if ns_count >= limit {
+                return Err(format!(
+                    "maximum schedules per namespace ({limit}) exceeded for '{}'",
+                    item.namespace
+                ));
+            }
+        }
+        let item_json = serde_json::to_string(&item).map_err(|e| e.to_string())?;
+        let next_ver = self.sched_version.load(Ordering::Acquire).saturating_add(1);
+        if let Some(ref mut conn) = *db_guard {
+            sqlite_upsert_item(conn, &item, &item_json, next_ver)?;
+        }
+        self.sched_version.store(next_ver, Ordering::Release);
+        self.state
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .upsert(item.clone());
+        let delta = ScheduleDelta::Upsert {
+            version: next_ver,
+            item_json: item_json.into_bytes(),
+        };
+        Ok((item, delta))
+    }
+
+    /// Atomically mutates and persists a single existing schedule row to SQLite WAL *before*
+    /// updating in-memory `ScheduleState`. If `mutate` returns `(out, false)`, no write occurs.
+    fn commit_update_one<F, R>(
+        &self,
+        namespace: &str,
+        schedule_id: &str,
+        mutate: F,
+    ) -> Result<(R, Option<ScheduleDelta>), String>
     where
-        F: FnOnce(&mut Vec<ScheduleItem>) -> Result<R, String>,
+        F: FnOnce(Option<&mut ScheduleItem>) -> Result<(R, bool), String>,
     {
         self.check_healthy_store()?;
-        let _guard = self
-            .persist_lock
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let mut candidate: Vec<ScheduleItem> = self
-            .items
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        let out = mutate(&mut candidate)?;
-        let json_bytes = if let Some(ref path) = self.persist_path {
-            write_snapshot_atomic(path, &candidate)
-                .map_err(|e| format!("failed to persist schedule store '{}': {e}", path.display()))?
-        } else {
-            serde_json::to_vec(&candidate).map_err(|e| e.to_string())?
+        let mut db_guard = self.writer_db.lock().unwrap_or_else(|e| e.into_inner());
+        let mut candidate: Option<ScheduleItem> = {
+            let state = self.state.read().unwrap_or_else(|e| e.into_inner());
+            state
+                .resolve_key(namespace, schedule_id)
+                .and_then(|k| state.by_key.get(&k).cloned())
         };
-        let next_ver = self.sched_version.fetch_add(1, Ordering::AcqRel) + 1;
-        *self.items.write().unwrap_or_else(|e| e.into_inner()) = candidate;
-        Ok((out, next_ver, json_bytes))
+        let (out, changed) = mutate(candidate.as_mut())?;
+        if !changed {
+            return Ok((out, None));
+        }
+        let Some(updated) = candidate else {
+            return Ok((out, None));
+        };
+        let item_json = serde_json::to_string(&updated).map_err(|e| e.to_string())?;
+        let next_ver = self.sched_version.load(Ordering::Acquire).saturating_add(1);
+        if let Some(ref mut conn) = *db_guard {
+            sqlite_upsert_item(conn, &updated, &item_json, next_ver)?;
+        }
+        self.sched_version.store(next_ver, Ordering::Release);
+        self.state
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .upsert(updated);
+        let delta = ScheduleDelta::Upsert {
+            version: next_ver,
+            item_json: item_json.into_bytes(),
+        };
+        Ok((out, Some(delta)))
+    }
+
+    /// Atomically deletes a single schedule row from SQLite WAL *before* removing it from
+    /// in-memory `ScheduleState`.
+    fn commit_delete_one(
+        &self,
+        namespace: &str,
+        schedule_id: &str,
+    ) -> Result<(Option<String>, Option<ScheduleDelta>), String> {
+        self.check_healthy_store()?;
+        let mut db_guard = self.writer_db.lock().unwrap_or_else(|e| e.into_inner());
+        let resolved = {
+            let state = self.state.read().unwrap_or_else(|e| e.into_inner());
+            state.resolve_key(namespace, schedule_id)
+        };
+        let Some((found_ns, found_id)) = resolved else {
+            return Ok((None, None));
+        };
+        let next_ver = self.sched_version.load(Ordering::Acquire).saturating_add(1);
+        if let Some(ref mut conn) = *db_guard {
+            sqlite_delete_item(conn, &found_ns, &found_id, next_ver)?;
+        }
+        self.sched_version.store(next_ver, Ordering::Release);
+        self.state
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&found_ns, &found_id);
+        let delta = ScheduleDelta::Delete {
+            version: next_ver,
+            namespace: found_ns.clone(),
+            schedule_id: found_id,
+        };
+        Ok((Some(found_ns), Some(delta)))
+    }
+
+    fn apply_follower_delta(&self, delta: &ScheduleDelta) -> Result<(), String> {
+        let version = delta.version();
+        if version <= self.sched_version.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        match delta {
+            ScheduleDelta::Upsert { item_json, .. } => {
+                let item: ScheduleItem = serde_json::from_slice(item_json)
+                    .map_err(|e| format!("invalid replicated schedule delta item: {e}"))?;
+                let json_str = std::str::from_utf8(item_json)
+                    .map_err(|e| format!("invalid utf8 in replicated schedule delta: {e}"))?;
+                let mut db_guard = self.writer_db.lock().unwrap_or_else(|e| e.into_inner());
+                if version <= self.sched_version.load(Ordering::Acquire) {
+                    return Ok(());
+                }
+                if self
+                    .load_error
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .is_none()
+                {
+                    if let Some(ref mut conn) = *db_guard {
+                        sqlite_upsert_item(conn, &item, json_str, version)?;
+                    }
+                }
+                self.state
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .upsert(item);
+                self.sched_version.store(version, Ordering::Release);
+                Ok(())
+            }
+            ScheduleDelta::Delete {
+                namespace,
+                schedule_id,
+                ..
+            } => {
+                let mut db_guard = self.writer_db.lock().unwrap_or_else(|e| e.into_inner());
+                if version <= self.sched_version.load(Ordering::Acquire) {
+                    return Ok(());
+                }
+                if self
+                    .load_error
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .is_none()
+                {
+                    if let Some(ref mut conn) = *db_guard {
+                        sqlite_delete_item(conn, namespace, schedule_id, version)?;
+                    }
+                }
+                self.state
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(namespace, schedule_id);
+                self.sched_version.store(version, Ordering::Release);
+                Ok(())
+            }
+        }
     }
 
     fn apply_follower_snapshot(&self, version: u64, json_bytes: &[u8]) -> Result<(), String> {
@@ -1232,39 +2153,105 @@ impl ScheduleInner {
         }
         let parsed: Vec<ScheduleItem> = serde_json::from_slice(json_bytes)
             .map_err(|e| format!("invalid replicated schedule snapshot: {e}"))?;
-        let _guard = self
-            .persist_lock
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut db_guard = self.writer_db.lock().unwrap_or_else(|e| e.into_inner());
         if version <= self.sched_version.load(Ordering::Acquire) {
             return Ok(());
         }
-        if let Some(ref path) = self.persist_path {
-            if self
-                .load_error
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .is_none()
-            {
-                write_snapshot_atomic(path, &parsed).map_err(|e| {
-                    format!(
-                        "failed to persist replicated schedule snapshot '{}': {e}",
-                        path.display()
-                    )
-                })?;
+        if self
+            .load_error
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_none()
+        {
+            if let Some(ref mut conn) = *db_guard {
+                sqlite_replace_all(conn, &parsed, version)?;
             }
         }
-        *self.items.write().unwrap_or_else(|e| e.into_inner()) = parsed;
+        self.state
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .replace_all(parsed);
         self.sched_version.store(version, Ordering::Release);
         Ok(())
     }
 
-    async fn replicate_if_leader(&self, version: u64, json_bytes: Vec<u8>) {
+    fn snapshot_all_json(&self) -> Result<(u64, Vec<u8>), String> {
+        let ver = self.sched_version.load(Ordering::Acquire);
+        let items: Vec<ScheduleItem> = {
+            let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
+            guard.by_key.values().cloned().collect()
+        };
+        let bytes = serde_json::to_vec(&items).map_err(|e| e.to_string())?;
+        Ok((ver, bytes))
+    }
+
+    async fn replicate_delta_if_leader(&self, delta: ScheduleDelta) {
         if let Some(s0) = self.shards.first() {
             if s0.is_clustered() && s0.is_leader() {
-                let _ = s0.replicate_schedules_snapshot(version, json_bytes).await;
+                let _ = s0.replicate_schedule_delta(delta).await;
             }
         }
+    }
+
+    fn checkpoint_or_backup_db(&self, dest_path: &Path) -> Result<bool, String> {
+        self.check_healthy_store()?;
+        let db_guard = self.writer_db.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(ref conn) = *db_guard else {
+            return Ok(false);
+        };
+        if let Some(parent) = dest_path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                format!(
+                    "failed to create schedule backup dir '{}': {e}",
+                    parent.display()
+                )
+            })?;
+        }
+        static BACKUP_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+        let seq = BACKUP_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_name = format!(
+            "{}.backup.tmp.{seq}",
+            dest_path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(SCHEDULES_DB_FILENAME)
+        );
+        let tmp_path = dest_path.with_file_name(tmp_name);
+        let _ = std::fs::remove_file(&tmp_path);
+
+        if let Err(vac_err) = conn.execute(
+            "VACUUM INTO ?1",
+            params![tmp_path.to_string_lossy().as_ref()],
+        ) {
+            let _ = std::fs::remove_file(&tmp_path);
+            // Fallback: checkpoint WAL and copy main DB file atomically.
+            let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+            let Some(ref src_path) = self.db_path else {
+                return Err(format!("schedule sqlite backup failed: {vac_err}"));
+            };
+            std::fs::copy(src_path, &tmp_path).map_err(|copy_err| {
+                format!("schedule sqlite VACUUM INTO failed ({vac_err}) and copy fallback failed: {copy_err}")
+            })?;
+        }
+
+        if let Ok(f) = File::open(&tmp_path) {
+            let _ = f.sync_all();
+        }
+        if let Err(e) = std::fs::rename(&tmp_path, dest_path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(format!(
+                "failed to rename schedule backup '{}' -> '{}': {e}",
+                tmp_path.display(),
+                dest_path.display()
+            ));
+        }
+        #[cfg(unix)]
+        if let Some(parent) = dest_path.parent() {
+            if let Ok(dir_file) = File::open(parent) {
+                let _ = dir_file.sync_all();
+            }
+        }
+        Ok(true)
     }
 
     async fn get_or_connect_client(&self) -> Result<FluxTemporalClient, String> {
@@ -1718,58 +2705,141 @@ impl ScheduleEngine {
         internal_auth_key: Option<String>,
         visibility: VisibilityEngine,
     ) -> Self {
-        let persist_path = data_dir.map(|d| d.join(SCHEDULES_FILENAME));
-        let mut loaded_items = Vec::new();
+        let mut init_state = ScheduleState::default();
         let mut init_load_error: Option<String> = None;
+        let mut init_version: u64 = 0;
+        let mut writer_conn: Option<Connection> = None;
+        let mut reader_conn: Option<Connection> = None;
+        let mut db_path_opt: Option<PathBuf> = None;
 
-        if let Some(ref p) = persist_path {
-            if p.exists() {
-                match std::fs::read(p) {
-                    Ok(raw_bytes) => match serde_json::from_slice::<Vec<ScheduleItem>>(&raw_bytes) {
-                        Ok(items) => {
-                            loaded_items = items;
-                        }
-                        Err(parse_err) => {
-                            let corrupt_backup = p.with_extension(format!(
-                                "schedules.json.corrupt.{}",
-                                vis_now_ms()
-                            ));
-                            let _ = std::fs::copy(p, &corrupt_backup);
+        if let Some(dir) = data_dir {
+            let db_path = dir.join(SCHEDULES_DB_FILENAME);
+            let legacy_json_path = dir.join(SCHEDULES_FILENAME);
+            db_path_opt = Some(db_path.clone());
+
+            match open_schedule_db_writer(&db_path) {
+                Ok(mut conn) => {
+                    let existing_rows = match sqlite_row_count(&conn) {
+                        Ok(n) => n,
+                        Err(e) => {
                             let msg = format!(
-                                "corrupt schedule store '{}' ({parse_err}); quarantined copy at '{}' — refusing to overwrite",
-                                p.display(),
-                                corrupt_backup.display()
+                                "failed to inspect schedule db '{}' ({e}) — refusing to overwrite",
+                                db_path.display()
                             );
                             eprintln!("WARN [flux-schedules]: {msg}");
                             init_load_error = Some(msg);
+                            -1
                         }
-                    },
-                    Err(io_err) => {
-                        let msg = format!(
-                            "failed to read schedule store '{}' ({io_err}) — refusing to overwrite",
-                            p.display()
-                        );
-                        eprintln!("WARN [flux-schedules]: {msg}");
-                        init_load_error = Some(msg);
+                    };
+
+                    // One-time seamless migration from legacy `flux.schedules.json` when SQLite DB is empty.
+                    if init_load_error.is_none() && existing_rows == 0 && legacy_json_path.exists()
+                    {
+                        match std::fs::read(&legacy_json_path) {
+                            Ok(raw_bytes) => {
+                                match serde_json::from_slice::<Vec<ScheduleItem>>(&raw_bytes) {
+                                    Ok(items) => {
+                                        if let Err(e) = sqlite_replace_all(&mut conn, &items, 1) {
+                                            let msg = format!(
+                                                "failed migrating '{}' into '{}' ({e}) — refusing to overwrite",
+                                                legacy_json_path.display(),
+                                                db_path.display()
+                                            );
+                                            eprintln!("WARN [flux-schedules]: {msg}");
+                                            init_load_error = Some(msg);
+                                        } else {
+                                            let migrated_path = dir.join(format!(
+                                                "{SCHEDULES_FILENAME}.migrated.{}",
+                                                vis_now_ms()
+                                            ));
+                                            if let Err(ren_err) =
+                                                std::fs::rename(&legacy_json_path, &migrated_path)
+                                            {
+                                                eprintln!(
+                                                    "WARN [flux-schedules]: migrated {} schedules to '{}' but failed renaming '{}' -> '{}': {ren_err}",
+                                                    items.len(),
+                                                    db_path.display(),
+                                                    legacy_json_path.display(),
+                                                    migrated_path.display()
+                                                );
+                                            }
+                                        }
+                                    }
+                                    Err(parse_err) => {
+                                        let corrupt_backup = dir.join(format!(
+                                            "{SCHEDULES_FILENAME}.corrupt.{}",
+                                            vis_now_ms()
+                                        ));
+                                        let _ = std::fs::copy(&legacy_json_path, &corrupt_backup);
+                                        let msg = format!(
+                                            "corrupt schedule store '{}' ({parse_err}); quarantined copy at '{}' — refusing to overwrite",
+                                            legacy_json_path.display(),
+                                            corrupt_backup.display()
+                                        );
+                                        eprintln!("WARN [flux-schedules]: {msg}");
+                                        init_load_error = Some(msg);
+                                    }
+                                }
+                            }
+                            Err(io_err) => {
+                                let msg = format!(
+                                    "failed to read schedule store '{}' ({io_err}) — refusing to overwrite",
+                                    legacy_json_path.display()
+                                );
+                                eprintln!("WARN [flux-schedules]: {msg}");
+                                init_load_error = Some(msg);
+                            }
+                        }
                     }
+
+                    if init_load_error.is_none() {
+                        match sqlite_load_all(&conn) {
+                            Ok((items, ver)) => {
+                                init_state.replace_all(items);
+                                init_version = ver;
+                            }
+                            Err(load_err) => {
+                                let msg = format!(
+                                    "failed to load schedules from '{}' ({load_err}) — refusing to overwrite",
+                                    db_path.display()
+                                );
+                                eprintln!("WARN [flux-schedules]: {msg}");
+                                init_load_error = Some(msg);
+                            }
+                        }
+                    }
+
+                    if init_load_error.is_none() {
+                        reader_conn = open_schedule_db_reader(&db_path).ok();
+                    }
+                    writer_conn = Some(conn);
+                }
+                Err(open_err) => {
+                    let msg = format!(
+                        "failed to open schedule store '{}' ({open_err}) — refusing to overwrite",
+                        db_path.display()
+                    );
+                    eprintln!("WARN [flux-schedules]: {msg}");
+                    init_load_error = Some(msg);
                 }
             }
         }
 
         let inner = Arc::new(ScheduleInner {
-            items: RwLock::new(loaded_items),
-            persist_lock: std::sync::Mutex::new(()),
-            persist_path,
+            state: RwLock::new(init_state),
+            writer_db: std::sync::Mutex::new(writer_conn),
+            reader_db: reader_conn.map(std::sync::Mutex::new),
+            db_path: db_path_opt,
             load_error: RwLock::new(init_load_error),
-            sched_version: AtomicU64::new(1),
+            sched_version: AtomicU64::new(init_version),
             shards: shards.clone(),
             local_grpc_url,
             internal_auth_key,
             visibility,
             tenant_auth: RwLock::new(None),
             client_cache: tokio::sync::Mutex::new(None),
-            known_closed_runs: RwLock::new(std::collections::HashSet::new()),
-            last_buffered_check_ms: RwLock::new(std::collections::HashMap::new()),
+            known_closed_runs: RwLock::new(HashSet::new()),
+            last_buffered_check_ms: RwLock::new(HashMap::new()),
         });
 
         let eng = Self {
@@ -1825,8 +2895,120 @@ impl ScheduleEngine {
             .clone()
     }
 
+    pub fn current_version(&self) -> u64 {
+        self.inner.sched_version.load(Ordering::Acquire)
+    }
+
+    pub fn export_snapshot_json(&self) -> Result<(u64, Vec<u8>), String> {
+        self.inner.check_healthy_store()?;
+        self.inner.snapshot_all_json()
+    }
+
+    pub fn apply_replicated_delta(&self, delta: &ScheduleDelta) -> Result<(), String> {
+        self.inner.apply_follower_delta(delta)
+    }
+
     pub fn apply_replicated_snapshot_json(&self, version: u64, raw: &[u8]) -> Result<(), String> {
         self.inner.apply_follower_snapshot(version, raw)
+    }
+
+    /// Creates a consistent, self-contained SQLite backup of `flux.schedules.db` at `dest_path`.
+    /// Returns `Ok(true)` if backed up, or `Ok(false)` for in-memory-only engines.
+    pub fn checkpoint_or_backup_db(&self, dest_path: &Path) -> Result<bool, String> {
+        self.inner.checkpoint_or_backup_db(dest_path)
+    }
+
+    /// O(1) schedule count for a namespace (or total across all namespaces if `""` or `"*"`).
+    pub fn count_namespace(&self, ns: &str) -> usize {
+        self.inner
+            .state
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .count_namespace(ns)
+    }
+
+    /// Alias for `count_namespace` for O(1) namespace schedule count lookups.
+    pub fn count_by_namespace(&self, ns: &str) -> usize {
+        self.count_namespace(ns)
+    }
+
+    /// Indexed O(page_size) paginated listing ordered by `(created_at_ms DESC, schedule_id ASC)`.
+    /// Returns `(page_items, total_matching_in_namespace)`.
+    pub fn list_page(
+        &self,
+        ns: &str,
+        offset: usize,
+        limit: usize,
+    ) -> Result<(Vec<ScheduleItem>, usize), String> {
+        self.inner.check_healthy_store()?;
+        let total = self.count_namespace(ns);
+        if limit == 0 || offset >= total {
+            return Ok((Vec::new(), total));
+        }
+        let trimmed = ns.trim();
+        let all_ns = trimmed.is_empty() || trimmed == "*";
+
+        if let Some(ref reader_mutex) = self.inner.reader_db {
+            let conn = reader_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            let mut out = Vec::with_capacity(limit.min(total.saturating_sub(offset)));
+            if all_ns {
+                let mut stmt = conn
+                    .prepare_cached(
+                        "SELECT item_json FROM schedules
+                         ORDER BY created_at_ms DESC, schedule_id ASC
+                         LIMIT ?1 OFFSET ?2",
+                    )
+                    .map_err(|e| format!("failed to prepare schedule list_page query: {e}"))?;
+                let rows = stmt
+                    .query_map(params![limit as i64, offset as i64], |r| {
+                        r.get::<_, String>(0)
+                    })
+                    .map_err(|e| format!("failed to query schedule list_page: {e}"))?;
+                for row in rows {
+                    let raw = row.map_err(|e| format!("failed reading schedule row: {e}"))?;
+                    let item: ScheduleItem = serde_json::from_str(&raw)
+                        .map_err(|e| format!("corrupt schedule json in sqlite: {e}"))?;
+                    out.push(item);
+                }
+            } else {
+                let mut stmt = conn
+                    .prepare_cached(
+                        "SELECT item_json FROM schedules
+                         WHERE namespace = ?1
+                         ORDER BY created_at_ms DESC, schedule_id ASC
+                         LIMIT ?2 OFFSET ?3",
+                    )
+                    .map_err(|e| format!("failed to prepare schedule list_page query: {e}"))?;
+                let rows = stmt
+                    .query_map(params![trimmed, limit as i64, offset as i64], |r| {
+                        r.get::<_, String>(0)
+                    })
+                    .map_err(|e| format!("failed to query schedule list_page: {e}"))?;
+                for row in rows {
+                    let raw = row.map_err(|e| format!("failed reading schedule row: {e}"))?;
+                    let item: ScheduleItem = serde_json::from_str(&raw)
+                        .map_err(|e| format!("corrupt schedule json in sqlite: {e}"))?;
+                    out.push(item);
+                }
+            }
+            return Ok((out, total));
+        }
+
+        // Fallback for memory-only test instances (no on-disk SQLite).
+        let guard = self.inner.state.read().unwrap_or_else(|e| e.into_inner());
+        let mut items: Vec<ScheduleItem> = guard
+            .by_key
+            .values()
+            .filter(|s| all_ns || s.namespace == trimmed)
+            .cloned()
+            .collect();
+        items.sort_by(|a, b| {
+            b.created_at_ms
+                .cmp(&a.created_at_ms)
+                .then_with(|| a.schedule_id.cmp(&b.schedule_id))
+        });
+        let page = items.into_iter().skip(offset).take(limit).collect();
+        Ok((page, total))
     }
 
     async fn tick_due_schedules(&self) {
@@ -1835,15 +3017,59 @@ impl ScheduleEngine {
         }
         let now = vis_now_ms();
         let due_list: Vec<ScheduleItem> = {
-            let guard = self.inner.items.read().unwrap_or_else(|e| e.into_inner());
-            guard
-                .iter()
-                .filter(|s| {
-                    (is_due(s, now) || !s.buffered_starts.is_empty())
-                        && s.retry_not_before_ms.is_none_or(|nb| now >= nb)
-                })
-                .cloned()
-                .collect()
+            let guard = self.inner.state.read().unwrap_or_else(|e| e.into_inner());
+            let upper = match now.checked_add(1) {
+                Some(next) => Bound::Excluded((next, String::new(), String::new())),
+                None => Bound::Unbounded,
+            };
+            let mut seen: HashSet<(String, String)> = HashSet::new();
+            let mut out: Vec<ScheduleItem> = Vec::new();
+
+            // 1. O(K log N) range scan over `due_index` (zero work when idle!).
+            for (_, ns, sid) in guard.due_index.range((Bound::Unbounded, upper.clone())) {
+                if out.len() >= MAX_TICK_DISPATCH_BATCH {
+                    break;
+                }
+                let key = (ns.clone(), sid.clone());
+                if let Some(item) = guard.by_key.get(&key) {
+                    if seen.insert(key) {
+                        out.push(item.clone());
+                    }
+                }
+            }
+
+            // 2. O(K log N) range scan over `buffered_index` for pending buffered starts.
+            if out.len() < MAX_TICK_DISPATCH_BATCH && !guard.buffered_index.is_empty() {
+                let chk = self
+                    .inner
+                    .last_buffered_check_ms
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner());
+                for (_, ns, sid) in guard.buffered_index.range((Bound::Unbounded, upper)) {
+                    if out.len() >= MAX_TICK_DISPATCH_BATCH {
+                        break;
+                    }
+                    let key = (ns.clone(), sid.clone());
+                    if seen.contains(&key) {
+                        continue;
+                    }
+                    if let Some(item) = guard.by_key.get(&key) {
+                        // Skip throttled buffered-only items so they don't consume batch slots.
+                        let throttled = !is_due(item, now)
+                            && chk
+                                .get(&key)
+                                .is_some_and(|&prev| now.saturating_sub(prev) < 250);
+                        if throttled {
+                            continue;
+                        }
+                        if seen.insert(key) {
+                            out.push(item.clone());
+                        }
+                    }
+                }
+            }
+
+            out
         };
         if due_list.is_empty() {
             return;
@@ -1855,16 +3081,17 @@ impl ScheduleEngine {
                 if !manual && (sched.paused || out_of_actions) {
                     // A scheduled start whose turn comes while the schedule is paused or out
                     // of actions is dropped. Triggers and backfills are not held back.
-                    let commit_res = self.inner.commit_mutation(|items| {
-                        if let Some(target) = items.iter_mut().find(|s| {
-                            s.schedule_id == sched.schedule_id && s.namespace == sched.namespace
-                        }) {
-                            pop_buffered_start(target, buf_ts);
-                        }
-                        Ok(())
-                    });
-                    if let Ok(((), ver, snap)) = commit_res {
-                        self.inner.replicate_if_leader(ver, snap).await;
+                    let commit_res =
+                        self.inner
+                            .commit_update_one(&sched.namespace, &sched.schedule_id, |target_opt| {
+                                if let Some(target) = target_opt {
+                                    pop_buffered_start(target, buf_ts);
+                                    return Ok(((), true));
+                                }
+                                Ok(((), false))
+                            });
+                    if let Ok(((), Some(delta))) = commit_res {
+                        self.inner.replicate_delta_if_leader(delta).await;
                     }
                 } else {
                     let sched_key = (sched.namespace.clone(), sched.schedule_id.clone());
@@ -1896,29 +3123,31 @@ impl ScheduleEngine {
                                 .write()
                                 .unwrap_or_else(|e| e.into_inner())
                                 .remove(&sched_key);
-                            let commit_res = self.inner.commit_mutation(|items| {
-                                if let Some(target) = items.iter_mut().find(|s| {
-                                    s.schedule_id == sched.schedule_id
-                                        && s.namespace == sched.namespace
-                                }) {
-                                    pop_buffered_start(target, buf_ts);
-                                    target.last_run_at_ms = Some(buf_ts);
-                                    target.total_runs = target.total_runs.saturating_add(1);
-                                    if target.limited_actions && !manual {
-                                        target.remaining_actions =
-                                            (target.remaining_actions - 1).max(0);
-                                        if target.remaining_actions <= 0 {
-                                            target.next_run_at_ms = None;
-                                            target.next_nominal_at_ms = None;
+                            let commit_res = self.inner.commit_update_one(
+                                &sched.namespace,
+                                &sched.schedule_id,
+                                |target_opt| {
+                                    if let Some(target) = target_opt {
+                                        pop_buffered_start(target, buf_ts);
+                                        target.last_run_at_ms = Some(buf_ts);
+                                        target.total_runs = target.total_runs.saturating_add(1);
+                                        if target.limited_actions && !manual {
+                                            target.remaining_actions =
+                                                (target.remaining_actions - 1).max(0);
+                                            if target.remaining_actions <= 0 {
+                                                target.next_run_at_ms = None;
+                                                target.next_nominal_at_ms = None;
+                                            }
                                         }
+                                        target.recent_runs.insert(0, rec.clone());
+                                        target.recent_runs.truncate(MAX_RECENT_RUNS);
+                                        return Ok(((), true));
                                     }
-                                    target.recent_runs.insert(0, rec.clone());
-                                    target.recent_runs.truncate(MAX_RECENT_RUNS);
-                                }
-                                Ok(())
-                            });
-                            if let Ok(((), ver, snap)) = commit_res {
-                                self.inner.replicate_if_leader(ver, snap).await;
+                                    Ok(((), false))
+                                },
+                            );
+                            if let Ok(((), Some(delta))) = commit_res {
+                                self.inner.replicate_delta_if_leader(delta).await;
                             }
                         }
                     }
@@ -1933,38 +3162,40 @@ impl ScheduleEngine {
             let nominal_ms = sched.next_nominal_at_ms.unwrap_or(scheduled_ms);
             let wall_now = vis_now_ms();
             if !produces_time(&sched, nominal_ms) {
-                let commit_res = self.inner.commit_mutation(|items| {
-                    if let Some(target) = items.iter_mut().find(|s| {
-                        s.schedule_id == sched.schedule_id && s.namespace == sched.namespace
-                    }) {
-                        if target.next_run_at_ms == Some(scheduled_ms) {
-                            set_next_run(target, wall_now);
-                        }
-                    }
-                    Ok(())
-                });
-                if let Ok(((), ver, snap)) = commit_res {
-                    self.inner.replicate_if_leader(ver, snap).await;
+                let commit_res =
+                    self.inner
+                        .commit_update_one(&sched.namespace, &sched.schedule_id, |target_opt| {
+                            if let Some(target) = target_opt {
+                                if target.next_run_at_ms == Some(scheduled_ms) {
+                                    set_next_run(target, wall_now);
+                                    return Ok(((), true));
+                                }
+                            }
+                            Ok(((), false))
+                        });
+                if let Ok(((), Some(delta))) = commit_res {
+                    self.inner.replicate_delta_if_leader(delta).await;
                 }
                 continue;
             }
             if wall_now.saturating_sub(scheduled_ms) > catchup_window_ms(&sched) {
                 // Too late to be worth starting: count it and move on to the next time.
-                let commit_res = self.inner.commit_mutation(|items| {
-                    if let Some(target) = items.iter_mut().find(|s| {
-                        s.schedule_id == sched.schedule_id && s.namespace == sched.namespace
-                    }) {
-                        if target.next_run_at_ms == Some(scheduled_ms) {
-                            target.missed_catchup_window =
-                                target.missed_catchup_window.saturating_add(1);
-                            target.retry_not_before_ms = None;
-                            set_next_run(target, scheduled_ms.max(wall_now));
-                        }
-                    }
-                    Ok(())
-                });
-                if let Ok(((), ver, snap)) = commit_res {
-                    self.inner.replicate_if_leader(ver, snap).await;
+                let commit_res =
+                    self.inner
+                        .commit_update_one(&sched.namespace, &sched.schedule_id, |target_opt| {
+                            if let Some(target) = target_opt {
+                                if target.next_run_at_ms == Some(scheduled_ms) {
+                                    target.missed_catchup_window =
+                                        target.missed_catchup_window.saturating_add(1);
+                                    target.retry_not_before_ms = None;
+                                    set_next_run(target, scheduled_ms.max(wall_now));
+                                    return Ok(((), true));
+                                }
+                            }
+                            Ok(((), false))
+                        });
+                if let Ok(((), Some(delta))) = commit_res {
+                    self.inner.replicate_delta_if_leader(delta).await;
                 }
                 continue;
             }
@@ -1975,30 +3206,33 @@ impl ScheduleEngine {
             {
                 DispatchOutcome::Started(mut rec) => {
                     rec.triggered_at_ms = scheduled_ms;
-                    let commit_res = self.inner.commit_mutation(|items| {
-                        if let Some(target) = items.iter_mut().find(|s| {
-                            s.schedule_id == sched.schedule_id && s.namespace == sched.namespace
-                        }) {
-                            // Guard against duplicate advancement if mutated concurrently.
-                            if target.next_run_at_ms == Some(scheduled_ms) {
-                                target.last_run_at_ms = Some(scheduled_ms);
-                                target.total_runs = target.total_runs.saturating_add(1);
-                                if target.limited_actions {
-                                    target.remaining_actions =
-                                        (target.remaining_actions - 1).max(0);
+                    let commit_res = self.inner.commit_update_one(
+                        &sched.namespace,
+                        &sched.schedule_id,
+                        |target_opt| {
+                            if let Some(target) = target_opt {
+                                // Guard against duplicate advancement if mutated concurrently.
+                                if target.next_run_at_ms == Some(scheduled_ms) {
+                                    target.last_run_at_ms = Some(scheduled_ms);
+                                    target.total_runs = target.total_runs.saturating_add(1);
+                                    if target.limited_actions {
+                                        target.remaining_actions =
+                                            (target.remaining_actions - 1).max(0);
+                                    }
+                                    target.recent_runs.insert(0, rec.clone());
+                                    target.recent_runs.truncate(MAX_RECENT_RUNS);
+                                    target.consecutive_failures = 0;
+                                    target.retry_not_before_ms = None;
+                                    target.last_error = None;
+                                    set_next_run(target, scheduled_ms.max(wall_now));
+                                    return Ok(((), true));
                                 }
-                                target.recent_runs.insert(0, rec.clone());
-                                target.recent_runs.truncate(MAX_RECENT_RUNS);
-                                target.consecutive_failures = 0;
-                                target.retry_not_before_ms = None;
-                                target.last_error = None;
-                                set_next_run(target, scheduled_ms.max(wall_now));
                             }
-                        }
-                        Ok(())
-                    });
-                    if let Ok(((), ver, snap)) = commit_res {
-                        self.inner.replicate_if_leader(ver, snap).await;
+                            Ok(((), false))
+                        },
+                    );
+                    if let Ok(((), Some(delta))) = commit_res {
+                        self.inner.replicate_delta_if_leader(delta).await;
                         self.inner.visibility.broadcast_raw_sse(
                             serde_json::json!({
                                 "kind": "schedule_triggered",
@@ -2014,73 +3248,87 @@ impl ScheduleEngine {
                     }
                 }
                 DispatchOutcome::SkippedOverlap => {
-                    let commit_res = self.inner.commit_mutation(|items| {
-                        if let Some(target) = items.iter_mut().find(|s| {
-                            s.schedule_id == sched.schedule_id && s.namespace == sched.namespace
-                        }) {
-                            if target.next_run_at_ms == Some(scheduled_ms) {
-                                target.overlap_skipped = target.overlap_skipped.saturating_add(1);
-                                set_next_run(target, scheduled_ms.max(wall_now));
+                    let commit_res = self.inner.commit_update_one(
+                        &sched.namespace,
+                        &sched.schedule_id,
+                        |target_opt| {
+                            if let Some(target) = target_opt {
+                                if target.next_run_at_ms == Some(scheduled_ms) {
+                                    target.overlap_skipped =
+                                        target.overlap_skipped.saturating_add(1);
+                                    set_next_run(target, scheduled_ms.max(wall_now));
+                                    return Ok(((), true));
+                                }
                             }
-                        }
-                        Ok(())
-                    });
-                    if let Ok(((), ver, snap)) = commit_res {
-                        self.inner.replicate_if_leader(ver, snap).await;
+                            Ok(((), false))
+                        },
+                    );
+                    if let Ok(((), Some(delta))) = commit_res {
+                        self.inner.replicate_delta_if_leader(delta).await;
                     }
                 }
                 DispatchOutcome::BufferedOverlap => {
-                    let commit_res = self.inner.commit_mutation(|items| {
-                        if let Some(target) = items.iter_mut().find(|s| {
-                            s.schedule_id == sched.schedule_id && s.namespace == sched.namespace
-                        }) {
-                            if target.next_run_at_ms == Some(scheduled_ms) {
-                                let cap = if target.overlap_policy == 3 { 100 } else { 1 };
-                                push_buffered_start(target, nominal_ms, false, cap);
-                                set_next_run(target, scheduled_ms.max(wall_now));
+                    let commit_res = self.inner.commit_update_one(
+                        &sched.namespace,
+                        &sched.schedule_id,
+                        |target_opt| {
+                            if let Some(target) = target_opt {
+                                if target.next_run_at_ms == Some(scheduled_ms) {
+                                    let cap = if target.overlap_policy == 3 { 100 } else { 1 };
+                                    push_buffered_start(target, nominal_ms, false, cap);
+                                    set_next_run(target, scheduled_ms.max(wall_now));
+                                    return Ok(((), true));
+                                }
                             }
-                        }
-                        Ok(())
-                    });
-                    if let Ok(((), ver, snap)) = commit_res {
-                        self.inner.replicate_if_leader(ver, snap).await;
+                            Ok(((), false))
+                        },
+                    );
+                    if let Ok(((), Some(delta))) = commit_res {
+                        self.inner.replicate_delta_if_leader(delta).await;
                     }
                 }
                 DispatchOutcome::TransientError(err_msg) => {
                     // Keep `next_run_at_ms = Some(scheduled_ms)` so daily/cron runs are NEVER skipped (`codex 16`)!
-                    let commit_res = self.inner.commit_mutation(|items| {
-                        if let Some(target) = items.iter_mut().find(|s| {
-                            s.schedule_id == sched.schedule_id && s.namespace == sched.namespace
-                        }) {
-                            let next_fail = target.consecutive_failures.saturating_add(1);
-                            let shift = (next_fail.saturating_sub(1)).min(6);
-                            let backoff_ms = (200u64 << shift).min(MAX_RETRY_BACKOFF_MS);
-                            target.consecutive_failures = next_fail;
-                            target.retry_not_before_ms = Some(wall_now.saturating_add(backoff_ms));
-                            target.last_error = Some(err_msg);
-                        }
-                        Ok(())
-                    });
-                    if let Ok(((), ver, snap)) = commit_res {
-                        self.inner.replicate_if_leader(ver, snap).await;
+                    let commit_res = self.inner.commit_update_one(
+                        &sched.namespace,
+                        &sched.schedule_id,
+                        |target_opt| {
+                            if let Some(target) = target_opt {
+                                let next_fail = target.consecutive_failures.saturating_add(1);
+                                let shift = (next_fail.saturating_sub(1)).min(6);
+                                let backoff_ms = (200u64 << shift).min(MAX_RETRY_BACKOFF_MS);
+                                target.consecutive_failures = next_fail;
+                                target.retry_not_before_ms =
+                                    Some(wall_now.saturating_add(backoff_ms));
+                                target.last_error = Some(err_msg);
+                                return Ok(((), true));
+                            }
+                            Ok(((), false))
+                        },
+                    );
+                    if let Ok(((), Some(delta))) = commit_res {
+                        self.inner.replicate_delta_if_leader(delta).await;
                     }
                 }
                 DispatchOutcome::PermanentReject(err_msg) => {
                     // Permanent validation/permission error (e.g. payload cap shrunk): pause schedule & surface error.
-                    let commit_res = self.inner.commit_mutation(|items| {
-                        if let Some(target) = items.iter_mut().find(|s| {
-                            s.schedule_id == sched.schedule_id && s.namespace == sched.namespace
-                        }) {
-                            target.paused = true;
-                            target.next_run_at_ms = None;
-                            target.next_nominal_at_ms = None;
-                            target.retry_not_before_ms = None;
-                            target.last_error = Some(err_msg);
-                        }
-                        Ok(())
-                    });
-                    if let Ok(((), ver, snap)) = commit_res {
-                        self.inner.replicate_if_leader(ver, snap).await;
+                    let commit_res = self.inner.commit_update_one(
+                        &sched.namespace,
+                        &sched.schedule_id,
+                        |target_opt| {
+                            if let Some(target) = target_opt {
+                                target.paused = true;
+                                target.next_run_at_ms = None;
+                                target.next_nominal_at_ms = None;
+                                target.retry_not_before_ms = None;
+                                target.last_error = Some(err_msg);
+                                return Ok(((), true));
+                            }
+                            Ok(((), false))
+                        },
+                    );
+                    if let Ok(((), Some(delta))) = commit_res {
+                        self.inner.replicate_delta_if_leader(delta).await;
                     }
                 }
             }
@@ -2088,16 +3336,21 @@ impl ScheduleEngine {
     }
 
     pub fn list(&self, namespace_filter: Option<&str>) -> Vec<ScheduleItem> {
-        let guard = self.inner.items.read().unwrap_or_else(|e| e.into_inner());
+        let guard = self.inner.state.read().unwrap_or_else(|e| e.into_inner());
         let mut out: Vec<ScheduleItem> = guard
-            .iter()
+            .by_key
+            .values()
             .filter(|s| match namespace_filter {
                 None | Some("*") | Some("") => true,
                 Some(ns) => s.namespace == ns,
             })
             .cloned()
             .collect();
-        out.sort_by_key(|a| std::cmp::Reverse(a.created_at_ms));
+        out.sort_by(|a, b| {
+            b.created_at_ms
+                .cmp(&a.created_at_ms)
+                .then_with(|| a.schedule_id.cmp(&b.schedule_id))
+        });
         out
     }
 
@@ -2107,11 +3360,16 @@ impl ScheduleEngine {
         } else {
             namespace.trim()
         };
-        let guard = self.inner.items.read().unwrap_or_else(|e| e.into_inner());
-        guard
-            .iter()
-            .find(|s| s.schedule_id == schedule_id && (ns == "*" || s.namespace == ns))
-            .cloned()
+        let guard = self.inner.state.read().unwrap_or_else(|e| e.into_inner());
+        if ns == "*" {
+            guard
+                .by_key
+                .values()
+                .find(|s| s.schedule_id == schedule_id)
+                .cloned()
+        } else {
+            guard.get_exact(ns, schedule_id).cloned()
+        }
     }
 
     pub async fn running_workflow_executions(&self, item: &ScheduleItem) -> Vec<WorkflowExecution> {
@@ -2270,8 +3528,7 @@ impl ScheduleEngine {
             default_timezone()
         };
         // Always validate IANA timezone even on interval schedules if provided.
-        let _: Tz = timezone
-            .parse()
+        let _ = TimeZone::get(&timezone)
             .map_err(|_| format!("invalid IANA timezone '{timezone}'"))?;
 
         let (spec_expr, interval_ms) = match spec_kind {
@@ -2342,24 +3599,25 @@ impl ScheduleEngine {
         namespace: &str,
         schedule_id: &str,
     ) -> Result<(), String> {
-        let ((), ver, snap) = self.inner.commit_mutation(|items| {
-            let Some(item) = items
-                .iter_mut()
-                .find(|s| s.schedule_id == schedule_id && s.namespace == namespace)
-            else {
-                return Ok(());
-            };
-            item.compute_limit_hit = true;
-            item.next_run_at_ms = None;
-            item.next_nominal_at_ms = None;
-            item.last_error = Some(COMPUTE_LIMIT_MESSAGE.to_string());
-            Ok(())
-        })?;
-        if let Ok(rt) = tokio::runtime::Handle::try_current() {
-            let inner = Arc::clone(&self.inner);
-            rt.spawn(async move {
-                inner.replicate_if_leader(ver, snap).await;
-            });
+        let ((), delta_opt) = self
+            .inner
+            .commit_update_one(namespace, schedule_id, |item_opt| {
+                let Some(item) = item_opt else {
+                    return Ok(((), false));
+                };
+                item.compute_limit_hit = true;
+                item.next_run_at_ms = None;
+                item.next_nominal_at_ms = None;
+                item.last_error = Some(COMPUTE_LIMIT_MESSAGE.to_string());
+                Ok(((), true))
+            })?;
+        if let Some(delta) = delta_opt {
+            if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                let inner = Arc::clone(&self.inner);
+                rt.spawn(async move {
+                    inner.replicate_delta_if_leader(delta).await;
+                });
+            }
         }
         Ok(())
     }
@@ -2376,23 +3634,11 @@ impl ScheduleEngine {
             Some(&admin_scope),
         )?;
         let now = item.created_at_ms;
-        let (created, ver, snap) = self.inner.commit_mutation(|items| {
-            if items
-                .iter()
-                .any(|s| s.namespace == item.namespace && s.schedule_id == item.schedule_id)
-            {
-                return Err(format!(
-                    "schedule '{}' already exists in namespace '{}'",
-                    item.schedule_id, item.namespace
-                ));
-            }
-            items.push(item.clone());
-            Ok(item)
-        })?;
+        let (created, delta) = self.inner.commit_insert(item)?;
         if let Ok(rt) = tokio::runtime::Handle::try_current() {
             let inner = Arc::clone(&self.inner);
             rt.spawn(async move {
-                inner.replicate_if_leader(ver, snap).await;
+                inner.replicate_delta_if_leader(delta).await;
             });
         }
         self.inner.visibility.broadcast_raw_sse(
@@ -2450,27 +3696,8 @@ impl ScheduleEngine {
         }
 
         let now = item.created_at_ms;
-        let (created, ver, snap) = self.inner.commit_mutation(|items| {
-            let ns_count = items.iter().filter(|s| s.namespace == item.namespace).count();
-            if ns_count >= 256 {
-                return Err(format!(
-                    "maximum schedules per namespace (256) exceeded for '{}'",
-                    item.namespace
-                ));
-            }
-            if items
-                .iter()
-                .any(|s| s.namespace == item.namespace && s.schedule_id == item.schedule_id)
-            {
-                return Err(format!(
-                    "schedule '{}' already exists in namespace '{}'",
-                    item.schedule_id, item.namespace
-                ));
-            }
-            items.push(item.clone());
-            Ok(item)
-        })?;
-        self.inner.replicate_if_leader(ver, snap).await;
+        let (created, delta) = self.inner.commit_insert(item)?;
+        self.inner.replicate_delta_if_leader(delta).await;
         self.inner.visibility.broadcast_raw_sse(
             serde_json::json!({
                 "kind": "schedule_updated",
@@ -2506,11 +3733,8 @@ impl ScheduleEngine {
             namespace.trim()
         };
         let now = vis_now_ms();
-        let (updated, ver, snap) = self.inner.commit_mutation(|items| {
-            let item = items
-                .iter_mut()
-                .find(|s| s.schedule_id == schedule_id && (ns == "*" || s.namespace == ns))
-                .ok_or_else(|| format!("schedule '{}' not found", schedule_id))?;
+        let (updated, delta_opt) = self.inner.commit_update_one(ns, schedule_id, |item_opt| {
+            let item = item_opt.ok_or_else(|| format!("schedule '{}' not found", schedule_id))?;
             item.paused = paused;
             if let Some(n) = note {
                 if !n.is_empty() {
@@ -2519,13 +3743,15 @@ impl ScheduleEngine {
             }
             item.retry_not_before_ms = None;
             set_next_run(item, now);
-            Ok(item.clone())
+            Ok((item.clone(), true))
         })?;
-        if let Ok(rt) = tokio::runtime::Handle::try_current() {
-            let inner = Arc::clone(&self.inner);
-            rt.spawn(async move {
-                inner.replicate_if_leader(ver, snap).await;
-            });
+        if let Some(delta) = delta_opt {
+            if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                let inner = Arc::clone(&self.inner);
+                rt.spawn(async move {
+                    inner.replicate_delta_if_leader(delta).await;
+                });
+            }
         }
         self.inner.visibility.broadcast_raw_sse(
             serde_json::json!({
@@ -2619,17 +3845,19 @@ impl ScheduleEngine {
             }
         }
 
-        let (updated, ver, snap) = self.inner.commit_mutation(|items| {
-            let existing = items
-                .iter_mut()
-                .find(|s| {
-                    s.namespace == replacement.namespace && s.schedule_id == replacement.schedule_id
-                })
-                .ok_or_else(|| format!("schedule '{}' not found", replacement.schedule_id))?;
-            Self::apply_update(existing, &replacement, &input);
-            Ok(existing.clone())
-        })?;
-        self.inner.replicate_if_leader(ver, snap).await;
+        let (updated, delta_opt) = self.inner.commit_update_one(
+            &replacement.namespace,
+            &replacement.schedule_id,
+            |existing_opt| {
+                let existing = existing_opt
+                    .ok_or_else(|| format!("schedule '{}' not found", replacement.schedule_id))?;
+                Self::apply_update(existing, &replacement, &input);
+                Ok((existing.clone(), true))
+            },
+        )?;
+        if let Some(delta) = delta_opt {
+            self.inner.replicate_delta_if_leader(delta).await;
+        }
         Ok(updated)
     }
 
@@ -2684,14 +3912,9 @@ impl ScheduleEngine {
         } else {
             namespace.trim()
         };
-        let snapshot = {
-            let guard = self.inner.items.read().unwrap_or_else(|e| e.into_inner());
-            guard
-                .iter()
-                .find(|s| s.schedule_id == schedule_id && (ns == "*" || s.namespace == ns))
-                .cloned()
-                .ok_or_else(|| format!("schedule '{}' not found", schedule_id))?
-        };
+        let snapshot = self
+            .get(ns, schedule_id)
+            .ok_or_else(|| format!("schedule '{}' not found", schedule_id))?;
         if snapshot.no_action {
             // Nothing to start: Temporal accepts the trigger and drops it.
             return Ok((snapshot, None));
@@ -2706,29 +3929,29 @@ impl ScheduleEngine {
             .await
         {
             DispatchOutcome::Started(rec) => {
-                let (updated, ver, snap) = self.inner.commit_mutation(|items| {
-                    let item = items
-                        .iter_mut()
-                        .find(|s| {
-                            s.schedule_id == snapshot.schedule_id
-                                && s.namespace == snapshot.namespace
-                        })
-                        .ok_or_else(|| {
+                let (updated, delta_opt) = self.inner.commit_update_one(
+                    &snapshot.namespace,
+                    &snapshot.schedule_id,
+                    |item_opt| {
+                        let item = item_opt.ok_or_else(|| {
                             format!("schedule '{}' was deleted concurrently", schedule_id)
                         })?;
-                    item.last_run_at_ms = Some(fire_ms);
-                    item.total_runs = item.total_runs.saturating_add(1);
-                    item.recent_runs.insert(0, rec.clone());
-                    item.recent_runs.truncate(MAX_RECENT_RUNS);
-                    item.consecutive_failures = 0;
-                    item.retry_not_before_ms = None;
-                    item.last_error = None;
-                    if item.next_run_at_ms.is_none() {
-                        set_next_run(item, fire_ms);
-                    }
-                    Ok(item.clone())
-                })?;
-                self.inner.replicate_if_leader(ver, snap).await;
+                        item.last_run_at_ms = Some(fire_ms);
+                        item.total_runs = item.total_runs.saturating_add(1);
+                        item.recent_runs.insert(0, rec.clone());
+                        item.recent_runs.truncate(MAX_RECENT_RUNS);
+                        item.consecutive_failures = 0;
+                        item.retry_not_before_ms = None;
+                        item.last_error = None;
+                        if item.next_run_at_ms.is_none() {
+                            set_next_run(item, fire_ms);
+                        }
+                        Ok((item.clone(), true))
+                    },
+                )?;
+                if let Some(delta) = delta_opt {
+                    self.inner.replicate_delta_if_leader(delta).await;
+                }
                 self.inner.visibility.broadcast_raw_sse(
                     serde_json::json!({
                         "kind": "schedule_triggered",
@@ -2744,20 +3967,20 @@ impl ScheduleEngine {
                 Ok((updated, Some(rec)))
             }
             DispatchOutcome::SkippedOverlap => {
-                let (updated, ver, snap) = self.inner.commit_mutation(|items| {
-                    let item = items
-                        .iter_mut()
-                        .find(|s| {
-                            s.schedule_id == snapshot.schedule_id
-                                && s.namespace == snapshot.namespace
-                        })
-                        .ok_or_else(|| {
+                let (updated, delta_opt) = self.inner.commit_update_one(
+                    &snapshot.namespace,
+                    &snapshot.schedule_id,
+                    |item_opt| {
+                        let item = item_opt.ok_or_else(|| {
                             format!("schedule '{}' was deleted concurrently", schedule_id)
                         })?;
-                    item.overlap_skipped = item.overlap_skipped.saturating_add(1);
-                    Ok(item.clone())
-                })?;
-                self.inner.replicate_if_leader(ver, snap).await;
+                        item.overlap_skipped = item.overlap_skipped.saturating_add(1);
+                        Ok((item.clone(), true))
+                    },
+                )?;
+                if let Some(delta) = delta_opt {
+                    self.inner.replicate_delta_if_leader(delta).await;
+                }
                 Ok((updated, None))
             }
             DispatchOutcome::BufferedOverlap => {
@@ -2766,21 +3989,21 @@ impl ScheduleEngine {
                 } else {
                     snapshot.overlap_policy
                 };
-                let (updated, ver, snap) = self.inner.commit_mutation(|items| {
-                    let item = items
-                        .iter_mut()
-                        .find(|s| {
-                            s.schedule_id == snapshot.schedule_id
-                                && s.namespace == snapshot.namespace
-                        })
-                        .ok_or_else(|| {
+                let (updated, delta_opt) = self.inner.commit_update_one(
+                    &snapshot.namespace,
+                    &snapshot.schedule_id,
+                    |item_opt| {
+                        let item = item_opt.ok_or_else(|| {
                             format!("schedule '{}' was deleted concurrently", schedule_id)
                         })?;
-                    let cap = if eff == 3 { 100 } else { 1 };
-                    push_buffered_start(item, fire_ms, true, cap);
-                    Ok(item.clone())
-                })?;
-                self.inner.replicate_if_leader(ver, snap).await;
+                        let cap = if eff == 3 { 100 } else { 1 };
+                        push_buffered_start(item, fire_ms, true, cap);
+                        Ok((item.clone(), true))
+                    },
+                )?;
+                if let Some(delta) = delta_opt {
+                    self.inner.replicate_delta_if_leader(delta).await;
+                }
                 Ok((updated, None))
             }
             DispatchOutcome::PermanentReject(e) | DispatchOutcome::TransientError(e) => Err(e),
@@ -2816,14 +4039,9 @@ impl ScheduleEngine {
         } else {
             namespace.trim()
         };
-        let mut cur_snapshot = {
-            let guard = self.inner.items.read().unwrap_or_else(|e| e.into_inner());
-            guard
-                .iter()
-                .find(|s| s.schedule_id == schedule_id && (ns == "*" || s.namespace == ns))
-                .cloned()
-                .ok_or_else(|| format!("schedule '{}' not found", schedule_id))?
-        };
+        let mut cur_snapshot = self
+            .get(ns, schedule_id)
+            .ok_or_else(|| format!("schedule '{}' not found", schedule_id))?;
         if cur_snapshot.no_action {
             return Ok(cur_snapshot);
         }
@@ -2867,29 +4085,30 @@ impl ScheduleEngine {
             }
         }
 
-        let (updated, ver, snap) = self.inner.commit_mutation(|items| {
-            let item = items
-                .iter_mut()
-                .find(|s| {
-                    s.schedule_id == cur_snapshot.schedule_id
-                        && s.namespace == cur_snapshot.namespace
-                })
-                .ok_or_else(|| format!("schedule '{}' was deleted concurrently", schedule_id))?;
-            if let Some(last) = started_recs.last() {
-                item.last_run_at_ms = Some(last.triggered_at_ms);
-            }
-            item.total_runs = item.total_runs.saturating_add(started_recs.len() as u64);
-            item.overlap_skipped = item.overlap_skipped.saturating_add(skipped_cnt);
-            for r in started_recs {
-                item.recent_runs.insert(0, r);
-            }
-            item.recent_runs.truncate(MAX_RECENT_RUNS);
-            for ts in buffered_ts {
-                push_buffered_start(item, ts, true, 100);
-            }
-            Ok(item.clone())
-        })?;
-        self.inner.replicate_if_leader(ver, snap).await;
+        let (updated, delta_opt) = self.inner.commit_update_one(
+            &cur_snapshot.namespace,
+            &cur_snapshot.schedule_id,
+            |item_opt| {
+                let item = item_opt
+                    .ok_or_else(|| format!("schedule '{}' was deleted concurrently", schedule_id))?;
+                if let Some(last) = started_recs.last() {
+                    item.last_run_at_ms = Some(last.triggered_at_ms);
+                }
+                item.total_runs = item.total_runs.saturating_add(started_recs.len() as u64);
+                item.overlap_skipped = item.overlap_skipped.saturating_add(skipped_cnt);
+                for r in started_recs {
+                    item.recent_runs.insert(0, r);
+                }
+                item.recent_runs.truncate(MAX_RECENT_RUNS);
+                for ts in buffered_ts {
+                    push_buffered_start(item, ts, true, 100);
+                }
+                Ok((item.clone(), true))
+            },
+        )?;
+        if let Some(delta) = delta_opt {
+            self.inner.replicate_delta_if_leader(delta).await;
+        }
         Ok(updated)
     }
 
@@ -2899,25 +4118,16 @@ impl ScheduleEngine {
         } else {
             namespace.trim()
         };
-        let mut found_ns: Option<String> = None;
-        let (deleted, ver, snap) = self.inner.commit_mutation(|items| {
-            if let Some(pos) = items
-                .iter()
-                .position(|s| s.schedule_id == schedule_id && (ns == "*" || s.namespace == ns))
-            {
-                let rem = items.remove(pos);
-                found_ns = Some(rem.namespace);
-                Ok(true)
-            } else {
-                Ok(false)
-            }
-        })?;
+        let (found_ns, delta_opt) = self.inner.commit_delete_one(ns, schedule_id)?;
+        let deleted = found_ns.is_some();
         if deleted {
-            if let Ok(rt) = tokio::runtime::Handle::try_current() {
-                let inner = Arc::clone(&self.inner);
-                rt.spawn(async move {
-                    inner.replicate_if_leader(ver, snap).await;
-                });
+            if let Some(delta) = delta_opt {
+                if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                    let inner = Arc::clone(&self.inner);
+                    rt.spawn(async move {
+                        inner.replicate_delta_if_leader(delta).await;
+                    });
+                }
             }
             if let Some(rns) = found_ns {
                 self.inner.visibility.broadcast_raw_sse(
@@ -2984,27 +4194,8 @@ impl ScheduleEngine {
                     None,
                 )?;
                 let now = item.created_at_ms;
-                let (created, ver, snap) = self.inner.commit_mutation(|items| {
-                    if items
-                        .iter()
-                        .any(|s| s.namespace == item.namespace && s.schedule_id == item.schedule_id)
-                    {
-                        return Err(format!(
-                            "schedule '{}' already exists in namespace '{}'",
-                            item.schedule_id, item.namespace
-                        ));
-                    }
-                    let ns_count = items.iter().filter(|s| s.namespace == item.namespace).count();
-                    if ns_count >= 256 {
-                        return Err(format!(
-                            "namespace '{}' reached maximum schedule limit (256)",
-                            item.namespace
-                        ));
-                    }
-                    items.push(item.clone());
-                    Ok(item)
-                })?;
-                self.inner.replicate_if_leader(ver, snap).await;
+                let (created, delta) = self.inner.commit_insert(item)?;
+                self.inner.replicate_delta_if_leader(delta).await;
                 self.inner.visibility.broadcast_raw_sse(
                     serde_json::json!({
                         "kind": "schedule_updated",
@@ -3034,18 +4225,20 @@ impl ScheduleEngine {
                     tenant_max_actions,
                     None,
                 )?;
-                let (updated, ver, snap) = self.inner.commit_mutation(|items| {
-                    let existing = items
-                        .iter_mut()
-                        .find(|s| {
-                            s.namespace == replacement.namespace
-                                && s.schedule_id == replacement.schedule_id
-                        })
-                        .ok_or_else(|| format!("schedule '{}' not found", replacement.schedule_id))?;
-                    Self::apply_update(existing, &replacement, &input);
-                    Ok(existing.clone())
-                })?;
-                self.inner.replicate_if_leader(ver, snap).await;
+                let (updated, delta_opt) = self.inner.commit_update_one(
+                    &replacement.namespace,
+                    &replacement.schedule_id,
+                    |existing_opt| {
+                        let existing = existing_opt.ok_or_else(|| {
+                            format!("schedule '{}' not found", replacement.schedule_id)
+                        })?;
+                        Self::apply_update(existing, &replacement, &input);
+                        Ok((existing.clone(), true))
+                    },
+                )?;
+                if let Some(delta) = delta_opt {
+                    self.inner.replicate_delta_if_leader(delta).await;
+                }
                 ClusterScheduleMutationReply::Item(updated)
             }
             ClusterScheduleMutation::SetPaused {
@@ -3181,6 +4374,33 @@ mod tests {
         assert_eq!(ny_2030.next_after_ms(dec_start), Some(expected_2030));
         // Impossible Feb 29 in non-leap year 2030 must still reject!
         assert!(CronSpec::parse("0 9 29 2 * 2030").is_err());
+
+        // Bundled `jiff-tzdb` resolves IANA zones even without system `/usr/share/zoneinfo`:
+        let bundled_db = jiff::tz::TimeZoneDatabase::bundled();
+        for zone in ["UTC", "America/New_York", "Europe/London", "US/Pacific"] {
+            assert!(
+                bundled_db.get(zone).is_ok(),
+                "bundled jiff-tzdb must resolve {zone}"
+            );
+        }
+
+        // Quartz `L`, `W`, and `#` extensions evaluate cleanly via `jiff`:
+        let last_day = CronSpec::parse("0 0 L * *").unwrap();
+        let jan1_2031 = crate::visibility::parse_rfc3339_to_ms("2031-01-01T00:00:00Z").unwrap();
+        let jan31_2031 = crate::visibility::parse_rfc3339_to_ms("2031-01-31T00:00:00Z").unwrap();
+        let feb28_2031 = crate::visibility::parse_rfc3339_to_ms("2031-02-28T00:00:00Z").unwrap();
+        assert_eq!(last_day.next_after_ms(jan1_2031), Some(jan31_2031));
+        assert_eq!(last_day.next_after_ms(jan31_2031), Some(feb28_2031));
+
+        // 2031-03-15 is a Saturday -> nearest weekday `15W` is Friday 2031-03-14.
+        let nearest_wd = CronSpec::parse("0 0 15W 3 *").unwrap();
+        let mar14_2031 = crate::visibility::parse_rfc3339_to_ms("2031-03-14T00:00:00Z").unwrap();
+        assert_eq!(nearest_wd.next_after_ms(jan1_2031), Some(mar14_2031));
+
+        // Last Friday of January 2031 is 2031-01-31.
+        let last_fri = CronSpec::parse("0 12 * * FRI#L").unwrap();
+        let jan31_noon = crate::visibility::parse_rfc3339_to_ms("2031-01-31T12:00:00Z").unwrap();
+        assert_eq!(last_fri.next_after_ms(jan1_2031), Some(jan31_noon));
     }
 
     #[test]
@@ -3210,5 +4430,310 @@ mod tests {
         assert!(res.is_err());
         assert_eq!(std::fs::read(&sched_file).unwrap(), b"{corrupt json!!!");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    static SCHED_ENV_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn sqlite_2000_schedules_fast_persist_reopen_count_list_page_and_due_index() {
+        let _env_guard = SCHED_ENV_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!(
+            "flux_sched_sqlite_2k_{}_{}",
+            std::process::id(),
+            vis_now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let total_n = 2_050usize;
+        let t0 = std::time::Instant::now();
+        {
+            let eng = ScheduleEngine::open(
+                Some(dir.clone()),
+                Vec::new(),
+                "127.0.0.1:7233".to_string(),
+                None,
+                VisibilityEngine::open(None),
+            );
+            assert_eq!(eng.load_error(), None);
+            for i in 0..total_n {
+                let paused = i % 5 == 0; // 410 paused, 1640 active in due_index
+                eng.create(CreateScheduleInput {
+                    schedule_id: format!("sched-{i:05}"),
+                    namespace: "scale-ns".to_string(),
+                    workflow_type: "ScaleWf".to_string(),
+                    spec_kind: "interval".to_string(),
+                    spec_expr: "every 1h".to_string(),
+                    paused,
+                    ..Default::default()
+                })
+                .unwrap();
+            }
+            let elapsed = t0.elapsed();
+            let max_allowed = if cfg!(debug_assertions) {
+                Duration::from_secs(5)
+            } else {
+                Duration::from_secs(1)
+            };
+            assert!(
+                elapsed < max_allowed,
+                "creating {total_n} schedules took {:?} (expected < {:?})",
+                elapsed,
+                max_allowed
+            );
+
+            assert_eq!(eng.count_namespace("scale-ns"), total_n);
+            assert_eq!(eng.count_namespace("other-ns"), 0);
+            assert_eq!(eng.count_namespace("*"), total_n);
+
+            // Verify due_index tracks exact active non-paused count.
+            {
+                let guard = eng.inner.state.read().unwrap();
+                assert_eq!(guard.due_index.len(), total_n - (total_n / 5));
+            }
+
+            // Verify SQLite backup helper produces a self-contained readable DB.
+            let backup_path = dir.join("backup_copy.db");
+            assert!(eng.checkpoint_or_backup_db(&backup_path).unwrap());
+            assert!(backup_path.exists());
+            let bconn = Connection::open(&backup_path).unwrap();
+            assert_eq!(sqlite_row_count(&bconn).unwrap(), total_n as i64);
+        }
+
+        // Reopen from `flux.schedules.db` and verify exact persistence, pagination & indexes.
+        assert!(dir.join(SCHEDULES_DB_FILENAME).exists());
+        let reopened = ScheduleEngine::open(
+            Some(dir.clone()),
+            Vec::new(),
+            "127.0.0.1:7233".to_string(),
+            None,
+            VisibilityEngine::open(None),
+        );
+        assert_eq!(reopened.load_error(), None);
+        assert_eq!(reopened.count_namespace("scale-ns"), total_n);
+        assert_eq!(
+            reopened.inner.state.read().unwrap().due_index.len(),
+            total_n - (total_n / 5)
+        );
+        assert!(reopened.get("scale-ns", "sched-00000").unwrap().paused);
+        assert!(!reopened.get("scale-ns", "sched-00001").unwrap().paused);
+
+        // Verify SQLite-indexed `list_page` covers all items without duplicates or gaps.
+        let mut seen_ids = HashSet::new();
+        let page_size = 200usize;
+        let mut offset = 0usize;
+        loop {
+            let (page, total) = reopened.list_page("scale-ns", offset, page_size).unwrap();
+            assert_eq!(total, total_n);
+            if page.is_empty() {
+                break;
+            }
+            for item in &page {
+                assert!(seen_ids.insert(item.schedule_id.clone()));
+            }
+            offset += page.len();
+        }
+        assert_eq!(seen_ids.len(), total_n);
+
+        // Verify delta replication (Upsert + Delete + idempotent replay).
+        let follower_dir = dir.join("follower");
+        let follower = ScheduleEngine::open(
+            Some(follower_dir),
+            Vec::new(),
+            "127.0.0.1:7233".to_string(),
+            None,
+            VisibilityEngine::open(None),
+        );
+        let sample = reopened.get("scale-ns", "sched-00001").unwrap();
+        let upsert_delta = ScheduleDelta::Upsert {
+            version: 1,
+            item_json: serde_json::to_vec(&sample).unwrap(),
+        };
+        follower.apply_replicated_delta(&upsert_delta).unwrap();
+        assert_eq!(follower.count_namespace("scale-ns"), 1);
+        assert_eq!(follower.inner.state.read().unwrap().due_index.len(), 1);
+        // Replay older/same version must be a no-op.
+        follower.apply_replicated_delta(&upsert_delta).unwrap();
+        assert_eq!(follower.count_namespace("scale-ns"), 1);
+
+        let del_delta = ScheduleDelta::Delete {
+            version: 2,
+            namespace: "scale-ns".to_string(),
+            schedule_id: "sched-00001".to_string(),
+        };
+        follower.apply_replicated_delta(&del_delta).unwrap();
+        assert_eq!(follower.count_namespace("scale-ns"), 0);
+        assert_eq!(follower.inner.state.read().unwrap().due_index.len(), 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_json_migrates_to_sqlite_and_renames_source_file() {
+        let _env_guard = SCHED_ENV_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!(
+            "flux_sched_migrate_{}_{}",
+            std::process::id(),
+            vis_now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let legacy_path = dir.join(SCHEDULES_FILENAME);
+        let legacy_json = serde_json::json!([
+            {
+                "schedule_id": "legacy-1",
+                "namespace": "mig-ns",
+                "workflow_type": "LegacyWf",
+                "task_queue": "tq",
+                "spec_kind": "interval",
+                "spec_expr": "every 1m",
+                "timezone": "UTC",
+                "interval_ms": 60000,
+                "workflow_id_prefix": "legacy-1",
+                "paused": false,
+                "created_at_ms": 1000,
+                "next_run_at_ms": 9999999999999u64
+            },
+            {
+                "schedule_id": "legacy-2",
+                "namespace": "mig-ns",
+                "workflow_type": "LegacyWf",
+                "task_queue": "tq",
+                "spec_kind": "interval",
+                "spec_expr": "every 5m",
+                "timezone": "UTC",
+                "interval_ms": 300000,
+                "workflow_id_prefix": "legacy-2",
+                "paused": true,
+                "created_at_ms": 2000
+            }
+        ]);
+        std::fs::write(&legacy_path, serde_json::to_vec_pretty(&legacy_json).unwrap()).unwrap();
+
+        {
+            let eng = ScheduleEngine::open(
+                Some(dir.clone()),
+                Vec::new(),
+                "127.0.0.1:7233".to_string(),
+                None,
+                VisibilityEngine::open(None),
+            );
+            assert_eq!(eng.load_error(), None);
+            assert_eq!(eng.count_namespace("mig-ns"), 2);
+            assert!(eng.get("mig-ns", "legacy-1").is_some());
+            assert!(eng.get("mig-ns", "legacy-2").is_some());
+
+            // Original `flux.schedules.json` must be renamed to `flux.schedules.json.migrated.<ts>`.
+            assert!(!legacy_path.exists());
+            let migrated_exists = std::fs::read_dir(&dir)
+                .unwrap()
+                .filter_map(Result::ok)
+                .any(|e| {
+                    e.file_name()
+                        .to_string_lossy()
+                        .starts_with(&format!("{SCHEDULES_FILENAME}.migrated."))
+                });
+            assert!(migrated_exists, "expected migrated legacy file in {dir:?}");
+
+            // Delete both migrated schedules.
+            assert!(eng.delete("mig-ns", "legacy-1").unwrap());
+            assert!(eng.delete("mig-ns", "legacy-2").unwrap());
+            assert_eq!(eng.count_namespace("mig-ns"), 0);
+        }
+
+        // Reopen: deleted schedules must NOT be re-imported!
+        let reopened = ScheduleEngine::open(
+            Some(dir.clone()),
+            Vec::new(),
+            "127.0.0.1:7233".to_string(),
+            None,
+            VisibilityEngine::open(None),
+        );
+        assert_eq!(reopened.load_error(), None);
+        assert_eq!(reopened.count_namespace("mig-ns"), 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn env_cap_override_enforces_exact_limit_with_exceeded_wording() {
+        let _env_guard = SCHED_ENV_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev = std::env::var_os("FLUX_MAX_SCHEDULES_PER_NAMESPACE");
+        std::env::set_var("FLUX_MAX_SCHEDULES_PER_NAMESPACE", "3");
+        assert_eq!(max_schedules_per_namespace(), 3);
+
+        let eng = ScheduleEngine::open(
+            None,
+            Vec::new(),
+            "127.0.0.1:7233".to_string(),
+            None,
+            VisibilityEngine::open(None),
+        );
+        for i in 0..3 {
+            eng.create(CreateScheduleInput {
+                schedule_id: format!("cap-{i}"),
+                namespace: "cap-ns".to_string(),
+                workflow_type: "CapWf".to_string(),
+                spec_kind: "interval".to_string(),
+                spec_expr: "every 1m".to_string(),
+                paused: true,
+                ..Default::default()
+            })
+            .unwrap();
+        }
+        let err = eng
+            .create(CreateScheduleInput {
+                schedule_id: "cap-3".to_string(),
+                namespace: "cap-ns".to_string(),
+                workflow_type: "CapWf".to_string(),
+                spec_kind: "interval".to_string(),
+                spec_expr: "every 1m".to_string(),
+                paused: true,
+                ..Default::default()
+            })
+            .unwrap_err();
+        assert_eq!(err, "maximum schedules per namespace (3) exceeded for 'cap-ns'");
+        assert!(err.contains("exceeded"));
+
+        // Another namespace still has its own independent cap of 3.
+        eng.create(CreateScheduleInput {
+            schedule_id: "other-0".to_string(),
+            namespace: "other-cap-ns".to_string(),
+            workflow_type: "CapWf".to_string(),
+            spec_kind: "interval".to_string(),
+            spec_expr: "every 1m".to_string(),
+            paused: true,
+            ..Default::default()
+        })
+        .unwrap();
+
+        // `0` means unlimited (`usize::MAX`).
+        std::env::set_var("FLUX_MAX_SCHEDULES_PER_NAMESPACE", "0");
+        assert_eq!(max_schedules_per_namespace(), usize::MAX);
+        eng.create(CreateScheduleInput {
+            schedule_id: "cap-3".to_string(),
+            namespace: "cap-ns".to_string(),
+            workflow_type: "CapWf".to_string(),
+            spec_kind: "interval".to_string(),
+            spec_expr: "every 1m".to_string(),
+            paused: true,
+            ..Default::default()
+        })
+        .unwrap();
+
+        match prev {
+            Some(v) => std::env::set_var("FLUX_MAX_SCHEDULES_PER_NAMESPACE", v),
+            None => std::env::remove_var("FLUX_MAX_SCHEDULES_PER_NAMESPACE"),
+        }
+        assert_eq!(
+            max_schedules_per_namespace(),
+            DEFAULT_MAX_SCHEDULES_PER_NAMESPACE
+        );
     }
 }

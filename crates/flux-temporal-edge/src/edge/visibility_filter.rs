@@ -6,7 +6,9 @@
 #![allow(clippy::result_large_err)]
 
 use crate::temporal_proto::*;
-use chrono::{DateTime, NaiveDateTime};
+use jiff::fmt::strtime;
+use jiff::tz::TimeZone;
+use jiff::Timestamp;
 use tonic::Status;
 
 #[derive(Clone, Debug)]
@@ -971,19 +973,15 @@ fn parse_timestamp_nanos(lit: &SqlLiteral) -> Result<i128, Status> {
         }
         SqlLiteral::Str(s) => {
             let trimmed = s.trim();
-            if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
-                return Ok(
-                    (dt.timestamp() as i128) * 1_000_000_000
-                        + (dt.timestamp_subsec_nanos() as i128),
-                );
+            if let Ok(ts) = trimmed.parse::<Timestamp>() {
+                return Ok(ts.as_nanosecond());
             }
-            if let Ok(ndt) = NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%d %H:%M:%S") {
-                let dt = ndt.and_utc();
-                return Ok((dt.timestamp() as i128) * 1_000_000_000);
-            }
-            if let Ok(ndt) = NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%dT%H:%M:%S") {
-                let dt = ndt.and_utc();
-                return Ok((dt.timestamp() as i128) * 1_000_000_000);
+            for fmt in ["%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S"] {
+                if let Ok(dt) = strtime::parse(fmt, trimmed).and_then(|tm| tm.to_datetime()) {
+                    if let Ok(ts) = TimeZone::UTC.to_timestamp(dt) {
+                        return Ok(ts.as_nanosecond());
+                    }
+                }
             }
             Err(invalid_expression(format!(
                 "unable to parse datetime '{s}'"

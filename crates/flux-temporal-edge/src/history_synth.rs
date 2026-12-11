@@ -517,6 +517,10 @@ pub struct RunChainLinks<'a> {
     /// Filled with the step sequence that produced each event (the next step sequence for
     /// events after the last step), so a caller can map an event id back to a step.
     pub event_step_seqs: Option<&'a RefCell<Vec<u32>>>,
+    /// When `Some(id)`, skip reading CAS blobs, decoding payloads, and constructing `HistoryEvent`
+    /// structs for any event with `event_id <= id` while preserving 100% exact `event_id`,
+    /// cross-event ID reference, and `history_size_bytes` progression for all events `> id`.
+    pub min_event_id_exclusive: Option<i64>,
 }
 
 #[inline]
@@ -681,6 +685,107 @@ where
     )
 }
 
+#[inline]
+fn step_header_byte_len(
+    step: &HotStepEntry,
+    tail_mode: HistoryTailMode,
+    is_terminal_step: bool,
+) -> i64 {
+    if matches!(tail_mode, HistoryTailMode::CloseEventOnly) && !is_terminal_step {
+        0
+    } else if step.is_cas_ticket {
+        CasTicket::from_bytes(step.payload_slice()).map_or(0i64, |t| t.byte_len as i64)
+    } else {
+        step.inline_len as i64
+    }
+}
+
+#[inline]
+fn load_step_raw_bytes<F>(
+    step: &HotStepEntry,
+    tail_mode: HistoryTailMode,
+    is_terminal_step: bool,
+    loaded_byte_len: &mut Option<i64>,
+    resolve_cas: &mut F,
+) -> Option<Vec<u8>>
+where
+    F: FnMut(FusedStepKind, &CasTicket) -> Option<Vec<u8>>,
+{
+    let raw = if matches!(tail_mode, HistoryTailMode::CloseEventOnly) && !is_terminal_step {
+        None
+    } else if step.is_cas_ticket {
+        CasTicket::from_bytes(step.payload_slice()).and_then(|t| resolve_cas(step.kind, &t))
+    } else if step.inline_len > 0 {
+        Some(step.payload_slice().to_vec())
+    } else {
+        None
+    };
+    *loaded_byte_len = Some(raw.as_ref().map_or(0i64, |b| b.len() as i64));
+    raw
+}
+
+fn resolve_child_init_meta<F>(
+    aid: u32,
+    tail_mode: HistoryTailMode,
+    child_wf_init_meta: &mut HashMap<u32, (String, String, Option<WorkflowType>, Option<Header>)>,
+    child_wf_init_steps: &HashMap<u32, HotStepEntry>,
+    resolve_cas: &mut F,
+) -> (String, String, Option<WorkflowType>, Option<Header>)
+where
+    F: FnMut(FusedStepKind, &CasTicket) -> Option<Vec<u8>>,
+{
+    if let Some(meta) = child_wf_init_meta.get(&aid) {
+        return meta.clone();
+    }
+    if let Some(init_step) = child_wf_init_steps.get(&aid) {
+        let mut ignored_len = None;
+        let bytes = load_step_raw_bytes(init_step, tail_mode, false, &mut ignored_len, resolve_cas);
+        let cmd_attrs = bytes
+            .as_deref()
+            .and_then(|b| StartChildWorkflowExecutionCommandAttributes::decode(b).ok())
+            .unwrap_or_default();
+        let meta = (
+            cmd_attrs.namespace,
+            cmd_attrs.workflow_id,
+            cmd_attrs.workflow_type,
+            cmd_attrs.header,
+        );
+        child_wf_init_meta.insert(aid, meta.clone());
+        return meta;
+    }
+    Default::default()
+}
+
+fn resolve_cancel_ext_target<F>(
+    aid: u32,
+    tail_mode: HistoryTailMode,
+    cancel_ext_targets: &mut HashMap<u32, WorkflowExecution>,
+    cancel_ext_init_steps: &HashMap<u32, HotStepEntry>,
+    resolve_cas: &mut F,
+) -> Option<WorkflowExecution>
+where
+    F: FnMut(FusedStepKind, &CasTicket) -> Option<Vec<u8>>,
+{
+    if let Some(target) = cancel_ext_targets.get(&aid) {
+        return Some(target.clone());
+    }
+    if let Some(init_step) = cancel_ext_init_steps.get(&aid) {
+        let mut ignored_len = None;
+        let bytes = load_step_raw_bytes(init_step, tail_mode, false, &mut ignored_len, resolve_cas);
+        let cmd_attrs = bytes
+            .as_deref()
+            .and_then(|b| RequestCancelExternalWorkflowExecutionCommandAttributes::decode(b).ok())
+            .unwrap_or_default();
+        let target = WorkflowExecution {
+            workflow_id: cmd_attrs.workflow_id,
+            run_id: cmd_attrs.run_id,
+        };
+        cancel_ext_targets.insert(aid, target.clone());
+        return Some(target);
+    }
+    None
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn synthesize_temporal_history_full_with_step_kind<F>(
     dag: &DagArena,
@@ -701,7 +806,12 @@ pub fn synthesize_temporal_history_full_with_step_kind<F>(
 where
     F: FnMut(FusedStepKind, &CasTicket) -> Option<Vec<u8>>,
 {
-    let mut events = Vec::with_capacity((slot.next_step_seq as usize) * 4 + 4);
+    let min_eid = run_links.min_event_id_exclusive.unwrap_or(0);
+    let mut events = if min_eid > 0 {
+        Vec::with_capacity(16)
+    } else {
+        Vec::with_capacity((slot.next_step_seq as usize) * 4 + 4)
+    };
     let mut cum_history_bytes = 0i64;
     let wft_timeout_ms = run_links
         .workflow_task_timeout_ms
@@ -727,8 +837,10 @@ where
         u32,
         (String, String, Option<WorkflowType>, Option<Header>),
     > = HashMap::new();
+    let mut child_wf_init_steps: HashMap<u32, HotStepEntry> = HashMap::new();
     let mut cancel_ext_init_ids: HashMap<u32, (i64, i64)> = HashMap::new();
     let mut cancel_ext_targets: HashMap<u32, WorkflowExecution> = HashMap::new();
+    let mut cancel_ext_init_steps: HashMap<u32, HotStepEntry> = HashMap::new();
     let mut sig_ext_init_ids: HashMap<u32, (i64, i64)> = HashMap::new();
     let mut upd_accepted_ids: HashMap<u32, i64> = HashMap::new();
     let mut emitted_failed_wft_seqs: HashSet<u32> = HashSet::new();
@@ -804,6 +916,7 @@ where
                     &mut next_event_id,
                     point,
                     wft_scheduled_id.take(),
+                    min_eid,
                 );
                 if let Some(reset_ts) = reset_ts {
                     last_ts = reset_ts;
@@ -850,6 +963,7 @@ where
                     &mut wft_emitted_for_open_trigger,
                     &mut pending_wft_unrecorded,
                     &mut first_wft_not_before_ms,
+                    min_eid,
                 );
             }
             let mut notes_idx = 0usize;
@@ -872,6 +986,7 @@ where
                             &scheduled_task_queue(&tq, sticky_queue),
                             wft_timeout_ms,
                             cum_history_bytes,
+                            min_eid,
                         );
                         last_wft_sched_id = closed_sched_id;
                         pending_wft_sched_ts = Some(closed_ts);
@@ -901,6 +1016,7 @@ where
                     &mut wft_emitted_for_open_trigger,
                     &mut pending_wft_unrecorded,
                     &mut first_wft_not_before_ms,
+                    min_eid,
                 );
             }
             if notes_idx < notes_slice.len() {
@@ -915,6 +1031,7 @@ where
                         &scheduled_task_queue(&tq, sticky_queue),
                         wft_timeout_ms,
                         cum_history_bytes,
+                        min_eid,
                     );
                     last_wft_sched_id = closed_sched_id;
                     pending_wft_sched_ts = Some(closed_ts);
@@ -957,13 +1074,16 @@ where
             } else {
                 sched_ts
             };
-            events.push(wft_scheduled_event(
-                next_event_id,
-                sched_ts,
-                &scheduled_task_queue(&tq, sticky_queue),
-                wft_timeout_ms,
-            ));
-            wft_scheduled_id = Some(next_event_id);
+            let sched_id = next_event_id;
+            if sched_id > min_eid {
+                events.push(wft_scheduled_event(
+                    sched_id,
+                    sched_ts,
+                    &scheduled_task_queue(&tq, sticky_queue),
+                    wft_timeout_ms,
+                ));
+            }
+            wft_scheduled_id = Some(sched_id);
             next_event_id += 1;
             first_wft_not_before_ms = 0;
         }
@@ -1007,23 +1127,8 @@ where
                 | FusedStepKind::WorkflowUpdateAccepted
                 | FusedStepKind::WorkflowUpdateCompleted
         );
-        let raw_bytes: Option<Vec<u8>> = if matches!(tail_mode, HistoryTailMode::CloseEventOnly)
-            && !is_terminal_step
-        {
-            None
-        } else if step.is_cas_ticket {
-            CasTicket::from_bytes(step.payload_slice()).and_then(|t| resolve_cas(step.kind, &t))
-        } else if step.inline_len > 0 {
-            Some(step.payload_slice().to_vec())
-        } else {
-            None
-        };
-        let step_payload_bytes = raw_bytes.as_ref().map_or(0i64, |b| b.len() as i64);
-        if !is_command_step {
-            cum_history_bytes = cum_history_bytes.saturating_add(step_payload_bytes);
-        }
+        let mut loaded_byte_len: Option<i64> = None;
 
-        let payloads_opt = raw_bytes.as_deref().and_then(decode_stored_payloads);
         let same_turn = (step.aux_attempt_or_ms & STEP_AUX_SAME_TURN_CONT) != 0;
         let was_act_started = (step.aux_attempt_or_ms & STEP_AUX_ACT_WAS_STARTED) != 0;
         let clean_aux =
@@ -1038,12 +1143,6 @@ where
                     .copied()
             })
             .unwrap_or(step.wft_started_ms);
-        let step_sdk_meta = run_links.wft_sdk_metadata.and_then(|m| {
-            m.get(&(chunk.branch_id, step.step_seq))
-                .or_else(|| m.get(&(slot.key.branch_id, step.step_seq)))
-                .or_else(|| m.get(&(0, step.step_seq)))
-                .cloned()
-        });
 
         let step_worker = run_links
             .wft_workers
@@ -1087,20 +1186,27 @@ where
                 let wft_sched_id = match wft_scheduled_id.take() {
                     Some(id) => id,
                     None => {
-                        let turn_attempt = turn_notes
-                            .and_then(|m| {
-                                lookup_by_step(m, chunk.branch_id, slot.key.branch_id, step.step_seq)
-                            })
-                            .map_or(1, |n| n.attempt.max(1) as i32);
                         let id = next_event_id;
-                        let mut sched_ev = wft_scheduled_event(
-                            id,
-                            sched_ts,
-                            &scheduled_task_queue(&tq, sticky_queue),
-                            wft_timeout_ms,
-                        );
-                        set_wft_scheduled_attempt(&mut sched_ev, turn_attempt);
-                        events.push(sched_ev);
+                        if id > min_eid {
+                            let turn_attempt = turn_notes
+                                .and_then(|m| {
+                                    lookup_by_step(
+                                        m,
+                                        chunk.branch_id,
+                                        slot.key.branch_id,
+                                        step.step_seq,
+                                    )
+                                })
+                                .map_or(1, |n| n.attempt.max(1) as i32);
+                            let mut sched_ev = wft_scheduled_event(
+                                id,
+                                sched_ts,
+                                &scheduled_task_queue(&tq, sticky_queue),
+                                wft_timeout_ms,
+                            );
+                            set_wft_scheduled_attempt(&mut sched_ev, turn_attempt);
+                            events.push(sched_ev);
+                        }
                         next_event_id += 1;
                         id
                     }
@@ -1110,25 +1216,35 @@ where
                 let wft_start_id = next_event_id;
                 prev_started_wft_id = current_started_wft_id;
                 current_started_wft_id = wft_start_id;
-                let approx_bytes = cur_cum_bytes.saturating_add((events.len() as i64) * 96);
-                events.push(wft_started_event(
-                    wft_start_id,
-                    start_ts,
-                    wft_sched_id,
-                    approx_bytes,
-                    step_worker,
-                ));
+                if wft_start_id > min_eid {
+                    let approx_bytes = cur_cum_bytes.saturating_add((wft_start_id - 1) * 96);
+                    events.push(wft_started_event(
+                        wft_start_id,
+                        start_ts,
+                        wft_sched_id,
+                        approx_bytes,
+                        step_worker,
+                    ));
+                }
                 next_event_id += 1;
 
                 let wft_comp_id = next_event_id;
-                events.push(wft_completed_event(
-                    wft_comp_id,
-                    step_ts,
-                    wft_sched_id,
-                    wft_start_id,
-                    step_sdk_meta.clone(),
-                    step_worker,
-                ));
+                if wft_comp_id > min_eid {
+                    let step_sdk_meta = run_links.wft_sdk_metadata.and_then(|m| {
+                        m.get(&(chunk.branch_id, step.step_seq))
+                            .or_else(|| m.get(&(slot.key.branch_id, step.step_seq)))
+                            .or_else(|| m.get(&(0, step.step_seq)))
+                            .cloned()
+                    });
+                    events.push(wft_completed_event(
+                        wft_comp_id,
+                        step_ts,
+                        wft_sched_id,
+                        wft_start_id,
+                        step_sdk_meta,
+                        step_worker,
+                    ));
+                }
                 next_event_id += 1;
                 last_wft_comp_id = wft_comp_id;
                 // The completion sets or clears the sticky queue for the tasks after it.
@@ -1152,125 +1268,145 @@ where
             ts
         };
 
-        let step_meta_opt = run_links.step_cmd_meta.and_then(|m| {
-            m.get(&(chunk.branch_id, step.step_seq))
-                .or_else(|| m.get(&(slot.key.branch_id, step.step_seq)))
-                .or_else(|| m.get(&(0, step.step_seq)))
-        });
         let events_len_before_step = events.len();
 
         match step.kind {
             FusedStepKind::WorkflowStarted => {
-                let first_run = if run_links.first_execution_run_id.is_empty() {
-                    run_id.to_string()
-                } else {
-                    run_links.first_execution_run_id.to_string()
-                };
-                // Temporal names a root only on a workflow that has a parent; a workflow
-                // without one is its own root and the event leaves the field out.
-                let root_exec_opt = (!run_links.parent_workflow_id.is_empty()).then(|| {
-                    if run_links.root_workflow_id.is_empty() {
-                        WorkflowExecution {
-                            workflow_id: run_links.parent_workflow_id.to_string(),
-                            run_id: run_links.parent_run_id.to_string(),
-                        }
-                    } else {
-                        WorkflowExecution {
-                            workflow_id: run_links.root_workflow_id.to_string(),
-                            run_id: if run_links.root_run_id.is_empty() {
-                                run_links.parent_run_id.to_string()
-                            } else {
-                                run_links.root_run_id.to_string()
-                            },
-                        }
-                    }
-                });
-                let exec_timeout_ms = run_links
-                    .workflow_execution_timeout_ms
-                    .filter(|&m| m > 0);
-                let chain_start_ms = if run_links.chain_started_at_ms > 0 {
-                    run_links.chain_started_at_ms
-                } else {
-                    step.timestamp_ms
-                };
-                let mut started_ev = make_history_event(
-                    next_event_id,
-                    Some(ts),
-                    EVENT_TYPE_WORKFLOW_EXECUTION_STARTED,
-                    history_event::Attributes::WorkflowExecutionStartedEventAttributes(
-                        WorkflowExecutionStartedEventAttributes {
-                            workflow_type: Some(WorkflowType {
-                                name: workflow_type_name.to_string(),
-                            }),
-                            parent_workflow_namespace: run_links
-                                .parent_workflow_namespace
-                                .to_string(),
-                            parent_workflow_namespace_id: if run_links.parent_workflow_id.is_empty()
-                                || run_links.parent_workflow_namespace.is_empty()
-                            {
-                                String::new()
-                            } else {
-                                namespace_uuid(run_links.parent_workflow_namespace)
-                            },
-                            parent_workflow_execution: if run_links.parent_workflow_id.is_empty() {
-                                None
-                            } else {
-                                Some(WorkflowExecution {
-                                    workflow_id: run_links.parent_workflow_id.to_string(),
-                                    run_id: run_links.parent_run_id.to_string(),
-                                })
-                            },
-                            parent_initiated_event_id: run_links.parent_initiated_event_id,
-                            root_workflow_execution: root_exec_opt,
-                            task_queue: Some(tq.clone()),
-                            input: payloads_opt,
-                            workflow_execution_timeout: exec_timeout_ms
-                                .map(ProtoDuration::from_millis),
-                            workflow_run_timeout: (run_timeout_ms > 0
-                                || run_links.run_timeout_recorded)
-                                .then(|| ProtoDuration::from_millis(run_timeout_ms)),
-                            workflow_task_timeout: Some(ProtoDuration::from_millis(wft_timeout_ms)),
-                            initiator: run_links.initiator,
-                            workflow_execution_expiration_time: exec_timeout_ms.map(|t| {
-                                ProtoTimestamp::from_epoch_millis(chain_start_ms.saturating_add(t))
-                            }),
-                            workflow_id: run_links.workflow_id.to_string(),
-                            continued_execution_run_id: run_links
-                                .continued_execution_run_id
-                                .to_string(),
-                            continued_failure: run_links.continued_failure.cloned(),
-                            last_completion_result: run_links.last_completion_result.cloned(),
-                            original_execution_run_id: if original_run_id.is_empty() {
-                                run_id.to_string()
-                            } else {
-                                original_run_id.to_string()
-                            },
-                            identity: run_links.identity.to_string(),
-                            first_execution_run_id: first_run,
-                            retry_policy: run_links
-                                .retry_policy
-                                .map(|p| retry_policy_with_defaults(Some(p))),
-                            attempt: run_links.attempt.max(1),
-                            cron_schedule: run_links.cron_schedule.to_string(),
-                            memo: non_empty_memo(run_links.memo.cloned()),
-                            search_attributes: non_empty_search_attributes(
-                                run_links.search_attributes.cloned(),
-                            ),
-                            header: run_links.header.cloned(),
-                            first_workflow_task_backoff: Some(ProtoDuration::from_millis(
-                                run_links.first_workflow_task_backoff_ms.unwrap_or(0),
-                            )),
-                            priority: run_links.priority.cloned(),
-                            ..Default::default()
-                        },
-                    ),
-                );
-                started_ev.user_metadata = run_links
-                    .user_metadata
-                    .cloned()
-                    .or_else(|| step_meta_opt.and_then(|sm| sm.user_metadata.clone()));
-                events.push(started_ev);
+                let ev_id = next_event_id;
                 next_event_id += 1;
+                if ev_id > min_eid {
+                    let raw_bytes = load_step_raw_bytes(
+                        step,
+                        tail_mode,
+                        is_terminal_step,
+                        &mut loaded_byte_len,
+                        &mut resolve_cas,
+                    );
+                    let payloads_opt = raw_bytes.as_deref().and_then(decode_stored_payloads);
+                    let step_meta_opt = run_links.step_cmd_meta.and_then(|m| {
+                        m.get(&(chunk.branch_id, step.step_seq))
+                            .or_else(|| m.get(&(slot.key.branch_id, step.step_seq)))
+                            .or_else(|| m.get(&(0, step.step_seq)))
+                    });
+                    let first_run = if run_links.first_execution_run_id.is_empty() {
+                        run_id.to_string()
+                    } else {
+                        run_links.first_execution_run_id.to_string()
+                    };
+                    // Temporal names a root only on a workflow that has a parent; a workflow
+                    // without one is its own root and the event leaves the field out.
+                    let root_exec_opt = (!run_links.parent_workflow_id.is_empty()).then(|| {
+                        if run_links.root_workflow_id.is_empty() {
+                            WorkflowExecution {
+                                workflow_id: run_links.parent_workflow_id.to_string(),
+                                run_id: run_links.parent_run_id.to_string(),
+                            }
+                        } else {
+                            WorkflowExecution {
+                                workflow_id: run_links.root_workflow_id.to_string(),
+                                run_id: if run_links.root_run_id.is_empty() {
+                                    run_links.parent_run_id.to_string()
+                                } else {
+                                    run_links.root_run_id.to_string()
+                                },
+                            }
+                        }
+                    });
+                    let exec_timeout_ms = run_links
+                        .workflow_execution_timeout_ms
+                        .filter(|&m| m > 0);
+                    let chain_start_ms = if run_links.chain_started_at_ms > 0 {
+                        run_links.chain_started_at_ms
+                    } else {
+                        step.timestamp_ms
+                    };
+                    let mut started_ev = make_history_event(
+                        ev_id,
+                        Some(ts),
+                        EVENT_TYPE_WORKFLOW_EXECUTION_STARTED,
+                        history_event::Attributes::WorkflowExecutionStartedEventAttributes(
+                            WorkflowExecutionStartedEventAttributes {
+                                workflow_type: Some(WorkflowType {
+                                    name: workflow_type_name.to_string(),
+                                }),
+                                parent_workflow_namespace: run_links
+                                    .parent_workflow_namespace
+                                    .to_string(),
+                                parent_workflow_namespace_id: if run_links
+                                    .parent_workflow_id
+                                    .is_empty()
+                                    || run_links.parent_workflow_namespace.is_empty()
+                                {
+                                    String::new()
+                                } else {
+                                    namespace_uuid(run_links.parent_workflow_namespace)
+                                },
+                                parent_workflow_execution: if run_links
+                                    .parent_workflow_id
+                                    .is_empty()
+                                {
+                                    None
+                                } else {
+                                    Some(WorkflowExecution {
+                                        workflow_id: run_links.parent_workflow_id.to_string(),
+                                        run_id: run_links.parent_run_id.to_string(),
+                                    })
+                                },
+                                parent_initiated_event_id: run_links.parent_initiated_event_id,
+                                root_workflow_execution: root_exec_opt,
+                                task_queue: Some(tq.clone()),
+                                input: payloads_opt,
+                                workflow_execution_timeout: exec_timeout_ms
+                                    .map(ProtoDuration::from_millis),
+                                workflow_run_timeout: (run_timeout_ms > 0
+                                    || run_links.run_timeout_recorded)
+                                    .then(|| ProtoDuration::from_millis(run_timeout_ms)),
+                                workflow_task_timeout: Some(ProtoDuration::from_millis(
+                                    wft_timeout_ms,
+                                )),
+                                initiator: run_links.initiator,
+                                workflow_execution_expiration_time: exec_timeout_ms.map(|t| {
+                                    ProtoTimestamp::from_epoch_millis(
+                                        chain_start_ms.saturating_add(t),
+                                    )
+                                }),
+                                workflow_id: run_links.workflow_id.to_string(),
+                                continued_execution_run_id: run_links
+                                    .continued_execution_run_id
+                                    .to_string(),
+                                continued_failure: run_links.continued_failure.cloned(),
+                                last_completion_result: run_links.last_completion_result.cloned(),
+                                original_execution_run_id: if original_run_id.is_empty() {
+                                    run_id.to_string()
+                                } else {
+                                    original_run_id.to_string()
+                                },
+                                identity: run_links.identity.to_string(),
+                                first_execution_run_id: first_run,
+                                retry_policy: run_links
+                                    .retry_policy
+                                    .map(|p| retry_policy_with_defaults(Some(p))),
+                                attempt: run_links.attempt.max(1),
+                                cron_schedule: run_links.cron_schedule.to_string(),
+                                memo: non_empty_memo(run_links.memo.cloned()),
+                                search_attributes: non_empty_search_attributes(
+                                    run_links.search_attributes.cloned(),
+                                ),
+                                header: run_links.header.cloned(),
+                                first_workflow_task_backoff: Some(ProtoDuration::from_millis(
+                                    run_links.first_workflow_task_backoff_ms.unwrap_or(0),
+                                )),
+                                priority: run_links.priority.cloned(),
+                                ..Default::default()
+                            },
+                        ),
+                    );
+                    started_ev.user_metadata = run_links
+                        .user_metadata
+                        .cloned()
+                        .or_else(|| step_meta_opt.and_then(|sm| sm.user_metadata.clone()));
+                    events.push(started_ev);
+                }
                 first_wft_not_before_ms = step.timestamp_ms.saturating_add(
                     run_links.first_workflow_task_backoff_ms.unwrap_or(0),
                 );
@@ -1289,142 +1425,168 @@ where
                     cum_history_bytes,
                 );
                 let sched_id = next_event_id;
-                scheduled_act_ids.insert(aid, sched_id);
-                let act_name = activity_names
-                    .get(&(chunk.branch_id, aid))
-                    .or_else(|| activity_names.get(&(slot.key.branch_id, aid)))
-                    .or_else(|| activity_names.get(&(0, aid)))
-                    .cloned()
-                    .unwrap_or_else(|| format!("activity_{aid}"));
-                let rp = retry_policy_with_defaults(
-                    activity_policies
-                        .get(&(chunk.branch_id, aid))
-                        .or_else(|| activity_policies.get(&(slot.key.branch_id, aid)))
-                        .or_else(|| activity_policies.get(&(0, aid))),
-                );
-                // An activity scheduled before timeouts were recorded ran under the engine's
-                // 30 s fallback.
-                let to_spec = activity_timeouts
-                    .get(&(chunk.branch_id, aid))
-                    .or_else(|| activity_timeouts.get(&(slot.key.branch_id, aid)))
-                    .or_else(|| activity_timeouts.get(&(0, aid)))
-                    .copied()
-                    .unwrap_or(ActivityTimeoutAttr {
-                        schedule_to_close_ms: Some(30_000),
-                        start_to_close_ms: Some(30_000),
-                        ..Default::default()
-                    });
-                let eff_to = to_spec.effective(run_timeout_ms);
-                let cmd_flags = run_links
-                    .activity_cmd_flags
-                    .and_then(|m| {
-                        m.get(&(chunk.branch_id, aid))
-                            .or_else(|| m.get(&(slot.key.branch_id, aid)))
-                            .or_else(|| m.get(&(0, aid)))
-                            .copied()
-                    })
-                    .unwrap_or(0);
-                let act_id_str = activity_custom_ids
-                    .get(&(chunk.branch_id, aid))
-                    .or_else(|| activity_custom_ids.get(&(slot.key.branch_id, aid)))
-                    .or_else(|| activity_custom_ids.get(&(0, aid)))
-                    .cloned()
-                    .unwrap_or_else(|| aid.to_string());
-                let act_tq = run_links
-                    .activity_task_queues
-                    .and_then(|m| {
-                        m.get(&(chunk.branch_id, aid))
-                            .or_else(|| m.get(&(slot.key.branch_id, aid)))
-                            .or_else(|| m.get(&(0, aid)))
-                    })
-                    .filter(|s| !s.is_empty())
-                    .map(|name| TaskQueue {
-                        name: name.clone(),
-                        kind: TASK_QUEUE_KIND_NORMAL,
-                        ..Default::default()
-                    })
-                    .unwrap_or_else(|| tq.clone());
-                let act_hdr = run_links.activity_headers.and_then(|m| {
-                    m.get(&(chunk.branch_id, aid))
-                        .or_else(|| m.get(&(slot.key.branch_id, aid)))
-                        .or_else(|| m.get(&(0, aid)))
-                        .cloned()
-                });
-                let act_prio = run_links.activity_priorities.and_then(|m| {
-                    m.get(&(chunk.branch_id, aid))
-                        .or_else(|| m.get(&(slot.key.branch_id, aid)))
-                        .or_else(|| m.get(&(0, aid)))
-                        .cloned()
-                });
-                events.push(make_history_event(
-                    sched_id,
-                    Some(ts),
-                    EVENT_TYPE_ACTIVITY_TASK_SCHEDULED,
-                    history_event::Attributes::ActivityTaskScheduledEventAttributes(
-                        ActivityTaskScheduledEventAttributes {
-                            activity_id: act_id_str,
-                            activity_type: Some(ActivityType { name: act_name }),
-                            task_queue: Some(act_tq),
-                            header: act_hdr.or_else(|| {
-                                (cmd_flags & ACTIVITY_CMD_HEADER_PRESENT != 0)
-                                    .then(Header::default)
-                            }),
-                            input: payloads_opt,
-                            schedule_to_close_timeout: Some(ProtoDuration::from_millis(
-                                eff_to.schedule_to_close_ms,
-                            )),
-                            schedule_to_start_timeout: Some(ProtoDuration::from_millis(
-                                eff_to.schedule_to_start_ms,
-                            )),
-                            start_to_close_timeout: Some(ProtoDuration::from_millis(
-                                eff_to.start_to_close_ms,
-                            )),
-                            heartbeat_timeout: Some(ProtoDuration::from_millis(
-                                eff_to.heartbeat_ms,
-                            )),
-                            workflow_task_completed_event_id: wft_comp_id,
-                            retry_policy: Some(rp),
-                            use_workflow_build_id: cmd_flags & ACTIVITY_CMD_USE_WORKFLOW_BUILD_ID
-                                != 0,
-                            priority: act_prio,
-                            ..Default::default()
-                        },
-                    ),
-                ));
                 next_event_id += 1;
+                scheduled_act_ids.insert(aid, sched_id);
+                if sched_id > min_eid {
+                    let raw_bytes = load_step_raw_bytes(
+                        step,
+                        tail_mode,
+                        is_terminal_step,
+                        &mut loaded_byte_len,
+                        &mut resolve_cas,
+                    );
+                    let payloads_opt = raw_bytes.as_deref().and_then(decode_stored_payloads);
+                    let act_name = activity_names
+                        .get(&(chunk.branch_id, aid))
+                        .or_else(|| activity_names.get(&(slot.key.branch_id, aid)))
+                        .or_else(|| activity_names.get(&(0, aid)))
+                        .cloned()
+                        .unwrap_or_else(|| format!("activity_{aid}"));
+                    let rp = retry_policy_with_defaults(
+                        activity_policies
+                            .get(&(chunk.branch_id, aid))
+                            .or_else(|| activity_policies.get(&(slot.key.branch_id, aid)))
+                            .or_else(|| activity_policies.get(&(0, aid))),
+                    );
+                    // An activity scheduled before timeouts were recorded ran under the engine's
+                    // 30 s fallback.
+                    let to_spec = activity_timeouts
+                        .get(&(chunk.branch_id, aid))
+                        .or_else(|| activity_timeouts.get(&(slot.key.branch_id, aid)))
+                        .or_else(|| activity_timeouts.get(&(0, aid)))
+                        .copied()
+                        .unwrap_or(ActivityTimeoutAttr {
+                            schedule_to_close_ms: Some(30_000),
+                            start_to_close_ms: Some(30_000),
+                            ..Default::default()
+                        });
+                    let eff_to = to_spec.effective(run_timeout_ms);
+                    let cmd_flags = run_links
+                        .activity_cmd_flags
+                        .and_then(|m| {
+                            m.get(&(chunk.branch_id, aid))
+                                .or_else(|| m.get(&(slot.key.branch_id, aid)))
+                                .or_else(|| m.get(&(0, aid)))
+                                .copied()
+                        })
+                        .unwrap_or(0);
+                    let act_id_str = activity_custom_ids
+                        .get(&(chunk.branch_id, aid))
+                        .or_else(|| activity_custom_ids.get(&(slot.key.branch_id, aid)))
+                        .or_else(|| activity_custom_ids.get(&(0, aid)))
+                        .cloned()
+                        .unwrap_or_else(|| aid.to_string());
+                    let act_tq = run_links
+                        .activity_task_queues
+                        .and_then(|m| {
+                            m.get(&(chunk.branch_id, aid))
+                                .or_else(|| m.get(&(slot.key.branch_id, aid)))
+                                .or_else(|| m.get(&(0, aid)))
+                        })
+                        .filter(|s| !s.is_empty())
+                        .map(|name| TaskQueue {
+                            name: name.clone(),
+                            kind: TASK_QUEUE_KIND_NORMAL,
+                            ..Default::default()
+                        })
+                        .unwrap_or_else(|| tq.clone());
+                    let act_hdr = run_links.activity_headers.and_then(|m| {
+                        m.get(&(chunk.branch_id, aid))
+                            .or_else(|| m.get(&(slot.key.branch_id, aid)))
+                            .or_else(|| m.get(&(0, aid)))
+                            .cloned()
+                    });
+                    let act_prio = run_links.activity_priorities.and_then(|m| {
+                        m.get(&(chunk.branch_id, aid))
+                            .or_else(|| m.get(&(slot.key.branch_id, aid)))
+                            .or_else(|| m.get(&(0, aid)))
+                            .cloned()
+                    });
+                    events.push(make_history_event(
+                        sched_id,
+                        Some(ts),
+                        EVENT_TYPE_ACTIVITY_TASK_SCHEDULED,
+                        history_event::Attributes::ActivityTaskScheduledEventAttributes(
+                            ActivityTaskScheduledEventAttributes {
+                                activity_id: act_id_str,
+                                activity_type: Some(ActivityType { name: act_name }),
+                                task_queue: Some(act_tq),
+                                header: act_hdr.or_else(|| {
+                                    (cmd_flags & ACTIVITY_CMD_HEADER_PRESENT != 0)
+                                        .then(Header::default)
+                                }),
+                                input: payloads_opt,
+                                schedule_to_close_timeout: Some(ProtoDuration::from_millis(
+                                    eff_to.schedule_to_close_ms,
+                                )),
+                                schedule_to_start_timeout: Some(ProtoDuration::from_millis(
+                                    eff_to.schedule_to_start_ms,
+                                )),
+                                start_to_close_timeout: Some(ProtoDuration::from_millis(
+                                    eff_to.start_to_close_ms,
+                                )),
+                                heartbeat_timeout: Some(ProtoDuration::from_millis(
+                                    eff_to.heartbeat_ms,
+                                )),
+                                workflow_task_completed_event_id: wft_comp_id,
+                                retry_policy: Some(rp),
+                                use_workflow_build_id: cmd_flags
+                                    & ACTIVITY_CMD_USE_WORKFLOW_BUILD_ID
+                                    != 0,
+                                priority: act_prio,
+                                ..Default::default()
+                            },
+                        ),
+                    ));
+                }
             }
             FusedStepKind::ActivityCompleted => {
                 let sched_id = scheduled_act_ids.get(&aid).copied().unwrap_or(1);
                 let act_start_id = next_event_id;
-                let attempt_meta =
-                    activity_attempt_meta(&run_links, chunk.branch_id, slot.key.branch_id, aid);
-                let (started_identity, closing_identity) = activity_event_identities(attempt_meta);
-                events.push(activity_started_event(
-                    act_start_id,
-                    act_started_ts,
-                    sched_id,
-                    (clean_aux.max(1)) as i32,
-                    started_identity,
-                    attempt_meta.and_then(|m| m.retry_last_failure.as_ref()),
-                    attempt_meta.and_then(|m| m.worker_version.clone()),
-                ));
                 next_event_id += 1;
-
-                events.push(make_history_event(
-                    next_event_id,
-                    Some(ts),
-                    EVENT_TYPE_ACTIVITY_TASK_COMPLETED,
-                    history_event::Attributes::ActivityTaskCompletedEventAttributes(
-                        ActivityTaskCompletedEventAttributes {
-                            result: payloads_opt,
-                            scheduled_event_id: sched_id,
-                            started_event_id: act_start_id,
-                            identity: closing_identity,
-                            ..Default::default()
-                        },
-                    ),
-                ));
+                let act_comp_id = next_event_id;
                 next_event_id += 1;
+                if act_start_id > min_eid || act_comp_id > min_eid {
+                    let attempt_meta =
+                        activity_attempt_meta(&run_links, chunk.branch_id, slot.key.branch_id, aid);
+                    let (started_identity, closing_identity) =
+                        activity_event_identities(attempt_meta);
+                    if act_start_id > min_eid {
+                        events.push(activity_started_event(
+                            act_start_id,
+                            act_started_ts,
+                            sched_id,
+                            (clean_aux.max(1)) as i32,
+                            started_identity,
+                            attempt_meta.and_then(|m| m.retry_last_failure.as_ref()),
+                            attempt_meta.and_then(|m| m.worker_version.clone()),
+                        ));
+                    }
+                    if act_comp_id > min_eid {
+                        let raw_bytes = load_step_raw_bytes(
+                            step,
+                            tail_mode,
+                            is_terminal_step,
+                            &mut loaded_byte_len,
+                            &mut resolve_cas,
+                        );
+                        let payloads_opt = raw_bytes.as_deref().and_then(decode_stored_payloads);
+                        events.push(make_history_event(
+                            act_comp_id,
+                            Some(ts),
+                            EVENT_TYPE_ACTIVITY_TASK_COMPLETED,
+                            history_event::Attributes::ActivityTaskCompletedEventAttributes(
+                                ActivityTaskCompletedEventAttributes {
+                                    result: payloads_opt,
+                                    scheduled_event_id: sched_id,
+                                    started_event_id: act_start_id,
+                                    identity: closing_identity,
+                                    ..Default::default()
+                                },
+                            ),
+                        ));
+                    }
+                }
                 if pending_wft_sched_ts.is_none() {
                     pending_wft_sched_ts = Some(ts);
                 }
@@ -1434,55 +1596,72 @@ where
             FusedStepKind::ActivityFailed => {
                 let sched_id = scheduled_act_ids.get(&aid).copied().unwrap_or(1);
                 let act_start_id = next_event_id;
-                let attempt_meta =
-                    activity_attempt_meta(&run_links, chunk.branch_id, slot.key.branch_id, aid);
-                let (started_identity, closing_identity) = activity_event_identities(attempt_meta);
-                let recorded_retry_state = ((clean_aux & STEP_AUX_ACT_RETRY_STATE_MASK)
-                    >> STEP_AUX_ACT_RETRY_STATE_SHIFT) as i32;
-                let failed_attempt = clean_aux & !STEP_AUX_ACT_RETRY_STATE_MASK;
-                events.push(activity_started_event(
-                    act_start_id,
-                    act_started_ts,
-                    sched_id,
-                    (failed_attempt.max(1)) as i32,
-                    started_identity,
-                    attempt_meta.and_then(|m| m.retry_last_failure.as_ref()),
-                    attempt_meta.and_then(|m| m.worker_version.clone()),
-                ));
                 next_event_id += 1;
-
-                // Preserves `encoded_attributes` (tag 20), `server_failure_info`, `cause`, etc. verbatim!
-                let failure_obj = raw_bytes
-                    .as_deref()
-                    .and_then(|b| Failure::decode(b).ok())
-                    .unwrap_or_else(|| {
-                        default_application_failure("activity failed".to_string(), "PythonSDK")
-                    });
-                let rp_for_fail = activity_policies
-                    .get(&(chunk.branch_id, aid))
-                    .or_else(|| activity_policies.get(&(slot.key.branch_id, aid)))
-                    .or_else(|| activity_policies.get(&(0, aid)));
-                let retry_state = if recorded_retry_state != 0 {
-                    recorded_retry_state
-                } else {
-                    activity_parity::legacy_failed_retry_state(&failure_obj, rp_for_fail)
-                };
-                events.push(make_history_event(
-                    next_event_id,
-                    Some(ts),
-                    EVENT_TYPE_ACTIVITY_TASK_FAILED,
-                    history_event::Attributes::ActivityTaskFailedEventAttributes(
-                        ActivityTaskFailedEventAttributes {
-                            failure: Some(failure_obj),
-                            scheduled_event_id: sched_id,
-                            started_event_id: act_start_id,
-                            identity: closing_identity,
-                            retry_state,
-                            ..Default::default()
-                        },
-                    ),
-                ));
+                let act_fail_id = next_event_id;
                 next_event_id += 1;
+                if act_start_id > min_eid || act_fail_id > min_eid {
+                    let attempt_meta =
+                        activity_attempt_meta(&run_links, chunk.branch_id, slot.key.branch_id, aid);
+                    let (started_identity, closing_identity) =
+                        activity_event_identities(attempt_meta);
+                    let recorded_retry_state = ((clean_aux & STEP_AUX_ACT_RETRY_STATE_MASK)
+                        >> STEP_AUX_ACT_RETRY_STATE_SHIFT) as i32;
+                    let failed_attempt = clean_aux & !STEP_AUX_ACT_RETRY_STATE_MASK;
+                    if act_start_id > min_eid {
+                        events.push(activity_started_event(
+                            act_start_id,
+                            act_started_ts,
+                            sched_id,
+                            (failed_attempt.max(1)) as i32,
+                            started_identity,
+                            attempt_meta.and_then(|m| m.retry_last_failure.as_ref()),
+                            attempt_meta.and_then(|m| m.worker_version.clone()),
+                        ));
+                    }
+                    if act_fail_id > min_eid {
+                        let raw_bytes = load_step_raw_bytes(
+                            step,
+                            tail_mode,
+                            is_terminal_step,
+                            &mut loaded_byte_len,
+                            &mut resolve_cas,
+                        );
+                        // Preserves `encoded_attributes` (tag 20), `server_failure_info`, `cause`, etc. verbatim!
+                        let failure_obj = raw_bytes
+                            .as_deref()
+                            .and_then(|b| Failure::decode(b).ok())
+                            .unwrap_or_else(|| {
+                                default_application_failure(
+                                    "activity failed".to_string(),
+                                    "PythonSDK",
+                                )
+                            });
+                        let rp_for_fail = activity_policies
+                            .get(&(chunk.branch_id, aid))
+                            .or_else(|| activity_policies.get(&(slot.key.branch_id, aid)))
+                            .or_else(|| activity_policies.get(&(0, aid)));
+                        let retry_state = if recorded_retry_state != 0 {
+                            recorded_retry_state
+                        } else {
+                            activity_parity::legacy_failed_retry_state(&failure_obj, rp_for_fail)
+                        };
+                        events.push(make_history_event(
+                            act_fail_id,
+                            Some(ts),
+                            EVENT_TYPE_ACTIVITY_TASK_FAILED,
+                            history_event::Attributes::ActivityTaskFailedEventAttributes(
+                                ActivityTaskFailedEventAttributes {
+                                    failure: Some(failure_obj),
+                                    scheduled_event_id: sched_id,
+                                    started_event_id: act_start_id,
+                                    identity: closing_identity,
+                                    retry_state,
+                                    ..Default::default()
+                                },
+                            ),
+                        ));
+                    }
+                }
                 if pending_wft_sched_ts.is_none() {
                     pending_wft_sched_ts = Some(ts);
                 }
@@ -1491,73 +1670,89 @@ where
             }
             FusedStepKind::ActivityTimedOut => {
                 let sched_id = scheduled_act_ids.get(&aid).copied().unwrap_or(1);
-                let attempt_meta =
-                    activity_attempt_meta(&run_links, chunk.branch_id, slot.key.branch_id, aid);
-                // The attempt before this one ended either on a timeout, whose type the step
-                // carries, or on a failure a worker reported, which the edge kept.
-                let previous_attempt_timeout = raw_bytes
-                    .as_deref()
-                    .and_then(|b| b.get(8).copied())
-                    .map_or(0, i32::from);
-                let previous_attempt_failure = if previous_attempt_timeout != 0 {
-                    Some(activity_parity::attempt_timeout_failure(previous_attempt_timeout))
-                } else {
-                    attempt_meta.and_then(|m| m.retry_last_failure.clone())
-                };
                 let act_start_id = if was_act_started {
                     let sid = next_event_id;
-                    events.push(activity_started_event(
-                        sid,
-                        act_started_ts,
-                        sched_id,
-                        (clean_aux.max(1)) as i32,
-                        activity_event_identities(attempt_meta).0,
-                        previous_attempt_failure.as_ref(),
-                        None,
-                    ));
                     next_event_id += 1;
                     sid
                 } else {
                     0
                 };
-                let (timeout_type, retry_state) = match raw_bytes.as_deref() {
-                    Some(b) if b.len() >= 8 => (
-                        i32::from_le_bytes(b[0..4].try_into().unwrap()),
-                        i32::from_le_bytes(b[4..8].try_into().unwrap()),
-                    ),
-                    _ => (TIMEOUT_TYPE_START_TO_CLOSE, RETRY_STATE_TIMEOUT),
-                };
-                let last_hb = run_links.activity_heartbeat_details.and_then(|m| {
-                    m.get(&(chunk.branch_id, aid))
-                        .or_else(|| {
-                            if slot.key.branch_id == 0 {
-                                m.get(&(0, aid))
-                            } else {
-                                None
-                            }
-                        })
-                        .cloned()
-                });
-                let failure_obj = activity_parity::closing_timeout_failure(
-                    timeout_type,
-                    retry_state,
-                    last_hb,
-                    previous_attempt_failure,
-                );
-                events.push(make_history_event(
-                    next_event_id,
-                    Some(ts),
-                    EVENT_TYPE_ACTIVITY_TASK_TIMED_OUT,
-                    history_event::Attributes::ActivityTaskTimedOutEventAttributes(
-                        ActivityTaskTimedOutEventAttributes {
-                            failure: Some(failure_obj),
-                            scheduled_event_id: sched_id,
-                            started_event_id: act_start_id,
-                            retry_state,
-                        },
-                    ),
-                ));
+                let act_to_id = next_event_id;
                 next_event_id += 1;
+                if (was_act_started && act_start_id > min_eid) || act_to_id > min_eid {
+                    let raw_bytes = load_step_raw_bytes(
+                        step,
+                        tail_mode,
+                        is_terminal_step,
+                        &mut loaded_byte_len,
+                        &mut resolve_cas,
+                    );
+                    let attempt_meta =
+                        activity_attempt_meta(&run_links, chunk.branch_id, slot.key.branch_id, aid);
+                    // The attempt before this one ended either on a timeout, whose type the step
+                    // carries, or on a failure a worker reported, which the edge kept.
+                    let previous_attempt_timeout = raw_bytes
+                        .as_deref()
+                        .and_then(|b| b.get(8).copied())
+                        .map_or(0, i32::from);
+                    let previous_attempt_failure = if previous_attempt_timeout != 0 {
+                        Some(activity_parity::attempt_timeout_failure(
+                            previous_attempt_timeout,
+                        ))
+                    } else {
+                        attempt_meta.and_then(|m| m.retry_last_failure.clone())
+                    };
+                    if was_act_started && act_start_id > min_eid {
+                        events.push(activity_started_event(
+                            act_start_id,
+                            act_started_ts,
+                            sched_id,
+                            (clean_aux.max(1)) as i32,
+                            activity_event_identities(attempt_meta).0,
+                            previous_attempt_failure.as_ref(),
+                            None,
+                        ));
+                    }
+                    if act_to_id > min_eid {
+                        let (timeout_type, retry_state) = match raw_bytes.as_deref() {
+                            Some(b) if b.len() >= 8 => (
+                                i32::from_le_bytes(b[0..4].try_into().unwrap()),
+                                i32::from_le_bytes(b[4..8].try_into().unwrap()),
+                            ),
+                            _ => (TIMEOUT_TYPE_START_TO_CLOSE, RETRY_STATE_TIMEOUT),
+                        };
+                        let last_hb = run_links.activity_heartbeat_details.and_then(|m| {
+                            m.get(&(chunk.branch_id, aid))
+                                .or_else(|| {
+                                    if slot.key.branch_id == 0 {
+                                        m.get(&(0, aid))
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .cloned()
+                        });
+                        let failure_obj = activity_parity::closing_timeout_failure(
+                            timeout_type,
+                            retry_state,
+                            last_hb,
+                            previous_attempt_failure,
+                        );
+                        events.push(make_history_event(
+                            act_to_id,
+                            Some(ts),
+                            EVENT_TYPE_ACTIVITY_TASK_TIMED_OUT,
+                            history_event::Attributes::ActivityTaskTimedOutEventAttributes(
+                                ActivityTaskTimedOutEventAttributes {
+                                    failure: Some(failure_obj),
+                                    scheduled_event_id: sched_id,
+                                    started_event_id: act_start_id,
+                                    retry_state,
+                                },
+                            ),
+                        ));
+                    }
+                }
                 if pending_wft_sched_ts.is_none() {
                     pending_wft_sched_ts = Some(ts);
                 }
@@ -1575,60 +1770,66 @@ where
                     cum_history_bytes,
                 );
                 let t_start_id = next_event_id;
+                next_event_id += 1;
                 started_timer_ids.insert(aid, t_start_id);
                 open_timer_ids.insert(aid, t_start_id);
-                let timer_id_str = run_links
-                    .timer_custom_ids
-                    .and_then(|m| {
-                        m.get(&(chunk.branch_id, aid))
-                            .or_else(|| m.get(&(slot.key.branch_id, aid)))
-                            .or_else(|| m.get(&(0, aid)))
-                            .cloned()
-                    })
-                    .unwrap_or_else(|| aid.to_string());
-                started_timer_strs.insert(aid, timer_id_str.clone());
-                events.push(make_history_event(
-                    t_start_id,
-                    Some(ts),
-                    EVENT_TYPE_TIMER_STARTED,
-                    history_event::Attributes::TimerStartedEventAttributes(
-                        TimerStartedEventAttributes {
-                            timer_id: timer_id_str,
-                            start_to_fire_timeout: Some(ProtoDuration::from_millis(
-                                step.timer_duration_ms(),
-                            )),
-                            workflow_task_completed_event_id: wft_comp_id,
-                        },
-                    ),
-                ));
-                next_event_id += 1;
-            }
-            FusedStepKind::TimerFired => {
-                if let Some(started_id) = open_timer_ids.remove(&aid) {
-                    let timer_id_str = started_timer_strs
-                        .get(&aid)
+                let custom_timer_id = run_links.timer_custom_ids.and_then(|m| {
+                    m.get(&(chunk.branch_id, aid))
+                        .or_else(|| m.get(&(slot.key.branch_id, aid)))
+                        .or_else(|| m.get(&(0, aid)))
+                });
+                if let Some(custom) = custom_timer_id {
+                    started_timer_strs.insert(aid, custom.clone());
+                }
+                if t_start_id > min_eid {
+                    let timer_id_str = custom_timer_id
                         .cloned()
-                        .or_else(|| {
-                            run_links.timer_custom_ids.and_then(|m| {
-                                m.get(&(chunk.branch_id, aid))
-                                    .or_else(|| m.get(&(slot.key.branch_id, aid)))
-                                    .or_else(|| m.get(&(0, aid)))
-                                    .cloned()
-                            })
-                        })
                         .unwrap_or_else(|| aid.to_string());
                     events.push(make_history_event(
-                        next_event_id,
+                        t_start_id,
                         Some(ts),
-                        EVENT_TYPE_TIMER_FIRED,
-                        history_event::Attributes::TimerFiredEventAttributes(
-                            TimerFiredEventAttributes {
+                        EVENT_TYPE_TIMER_STARTED,
+                        history_event::Attributes::TimerStartedEventAttributes(
+                            TimerStartedEventAttributes {
                                 timer_id: timer_id_str,
-                                started_event_id: started_id,
+                                start_to_fire_timeout: Some(ProtoDuration::from_millis(
+                                    step.timer_duration_ms(),
+                                )),
+                                workflow_task_completed_event_id: wft_comp_id,
                             },
                         ),
                     ));
+                }
+            }
+            FusedStepKind::TimerFired => {
+                if let Some(started_id) = open_timer_ids.remove(&aid) {
+                    let ev_id = next_event_id;
                     next_event_id += 1;
+                    if ev_id > min_eid {
+                        let timer_id_str = started_timer_strs
+                            .get(&aid)
+                            .cloned()
+                            .or_else(|| {
+                                run_links.timer_custom_ids.and_then(|m| {
+                                    m.get(&(chunk.branch_id, aid))
+                                        .or_else(|| m.get(&(slot.key.branch_id, aid)))
+                                        .or_else(|| m.get(&(0, aid)))
+                                        .cloned()
+                                })
+                            })
+                            .unwrap_or_else(|| aid.to_string());
+                        events.push(make_history_event(
+                            ev_id,
+                            Some(ts),
+                            EVENT_TYPE_TIMER_FIRED,
+                            history_event::Attributes::TimerFiredEventAttributes(
+                                TimerFiredEventAttributes {
+                                    timer_id: timer_id_str,
+                                    started_event_id: started_id,
+                                },
+                            ),
+                        ));
+                    }
                     if pending_wft_sched_ts.is_none() {
                         pending_wft_sched_ts = Some(ts);
                     }
@@ -1647,69 +1848,83 @@ where
                         &mut wft_emitted_for_open_trigger,
                         cum_history_bytes,
                     );
-                    let timer_id_str = started_timer_strs
-                        .get(&aid)
-                        .cloned()
-                        .or_else(|| {
-                            run_links.timer_custom_ids.and_then(|m| {
-                                m.get(&(chunk.branch_id, aid))
-                                    .or_else(|| m.get(&(slot.key.branch_id, aid)))
-                                    .or_else(|| m.get(&(0, aid)))
-                                    .cloned()
-                            })
-                        })
-                        .unwrap_or_else(|| aid.to_string());
-                    events.push(make_history_event(
-                        next_event_id,
-                        Some(ts),
-                        EVENT_TYPE_TIMER_CANCELED,
-                        history_event::Attributes::TimerCanceledEventAttributes(
-                            TimerCanceledEventAttributes {
-                                timer_id: timer_id_str,
-                                started_event_id: started_id,
-                                workflow_task_completed_event_id: wft_comp_id,
-                                identity: recorded_identity(
-                                    step_worker.map(|w| w.identity.as_str()),
-                                ),
-                            },
-                        ),
-                    ));
+                    let ev_id = next_event_id;
                     next_event_id += 1;
+                    if ev_id > min_eid {
+                        let timer_id_str = started_timer_strs
+                            .get(&aid)
+                            .cloned()
+                            .or_else(|| {
+                                run_links.timer_custom_ids.and_then(|m| {
+                                    m.get(&(chunk.branch_id, aid))
+                                        .or_else(|| m.get(&(slot.key.branch_id, aid)))
+                                        .or_else(|| m.get(&(0, aid)))
+                                        .cloned()
+                                })
+                            })
+                            .unwrap_or_else(|| aid.to_string());
+                        events.push(make_history_event(
+                            ev_id,
+                            Some(ts),
+                            EVENT_TYPE_TIMER_CANCELED,
+                            history_event::Attributes::TimerCanceledEventAttributes(
+                                TimerCanceledEventAttributes {
+                                    timer_id: timer_id_str,
+                                    started_event_id: started_id,
+                                    workflow_task_completed_event_id: wft_comp_id,
+                                    identity: recorded_identity(
+                                        step_worker.map(|w| w.identity.as_str()),
+                                    ),
+                                },
+                            ),
+                        ));
+                    }
                 }
             }
             FusedStepKind::WorkflowSignaled => {
-                let sig_name = signal_names
-                    .get(&aid)
-                    .cloned()
-                    .unwrap_or_else(|| "signal".to_string());
-                let sig_hdr = run_links.signal_headers.and_then(|m| m.get(&aid).cloned());
-                let sig_origin = run_links.signal_origins.and_then(|m| m.get(&aid));
-                let sig_ident = run_links
-                    .signal_identities
-                    .and_then(|m| m.get(&aid).map(String::as_str))
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("flux-signal")
-                    .to_string();
-                events.push(make_history_event(
-                    next_event_id,
-                    Some(ts),
-                    EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED,
-                    history_event::Attributes::WorkflowExecutionSignaledEventAttributes(
-                        WorkflowExecutionSignaledEventAttributes {
-                            signal_name: sig_name,
-                            input: payloads_opt,
-                            identity: sig_ident,
-                            header: sig_hdr,
-                            request_id: sig_origin
-                                .map(|o| o.request_id.clone())
-                                .unwrap_or_default(),
-                            external_workflow_execution: sig_origin
-                                .and_then(|o| o.external_workflow_execution.clone()),
-                            ..Default::default()
-                        },
-                    ),
-                ));
+                let ev_id = next_event_id;
                 next_event_id += 1;
+                if ev_id > min_eid {
+                    let raw_bytes = load_step_raw_bytes(
+                        step,
+                        tail_mode,
+                        is_terminal_step,
+                        &mut loaded_byte_len,
+                        &mut resolve_cas,
+                    );
+                    let payloads_opt = raw_bytes.as_deref().and_then(decode_stored_payloads);
+                    let sig_name = signal_names
+                        .get(&aid)
+                        .cloned()
+                        .unwrap_or_else(|| "signal".to_string());
+                    let sig_hdr = run_links.signal_headers.and_then(|m| m.get(&aid).cloned());
+                    let sig_origin = run_links.signal_origins.and_then(|m| m.get(&aid));
+                    let sig_ident = run_links
+                        .signal_identities
+                        .and_then(|m| m.get(&aid).map(String::as_str))
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("flux-signal")
+                        .to_string();
+                    events.push(make_history_event(
+                        ev_id,
+                        Some(ts),
+                        EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED,
+                        history_event::Attributes::WorkflowExecutionSignaledEventAttributes(
+                            WorkflowExecutionSignaledEventAttributes {
+                                signal_name: sig_name,
+                                input: payloads_opt,
+                                identity: sig_ident,
+                                header: sig_hdr,
+                                request_id: sig_origin
+                                    .map(|o| o.request_id.clone())
+                                    .unwrap_or_default(),
+                                external_workflow_execution: sig_origin
+                                    .and_then(|o| o.external_workflow_execution.clone()),
+                                ..Default::default()
+                            },
+                        ),
+                    ));
+                }
                 if pending_wft_sched_ts.is_none() {
                     pending_wft_sched_ts = Some(ts);
                 }
@@ -1717,31 +1932,41 @@ where
                 wft_emitted_for_open_trigger = false;
             }
             FusedStepKind::WorkflowCancelRequested => {
-                let cause_str = raw_bytes
-                    .as_deref()
-                    .map(|b| String::from_utf8_lossy(b).into_owned())
-                    .unwrap_or_default();
-                events.push(make_history_event(
-                    next_event_id,
-                    Some(ts),
-                    EVENT_TYPE_WORKFLOW_EXECUTION_CANCEL_REQUESTED,
-                    history_event::Attributes::WorkflowExecutionCancelRequestedEventAttributes(
-                        run_links
-                            .cancel_requests
-                            .and_then(|m| {
-                                m.get(&(chunk.branch_id, step.step_seq))
-                                    .or_else(|| m.get(&(slot.key.branch_id, step.step_seq)))
-                            })
-                            .cloned()
-                            .unwrap_or(WorkflowExecutionCancelRequestedEventAttributes {
-                                cause: cause_str,
-                                external_initiated_event_id: 0,
-                                external_workflow_execution: None,
-                                identity: "flux-client".to_string(),
-                            }),
-                    ),
-                ));
+                let ev_id = next_event_id;
                 next_event_id += 1;
+                if ev_id > min_eid {
+                    let raw_bytes = load_step_raw_bytes(
+                        step,
+                        tail_mode,
+                        is_terminal_step,
+                        &mut loaded_byte_len,
+                        &mut resolve_cas,
+                    );
+                    let cause_str = raw_bytes
+                        .as_deref()
+                        .map(|b| String::from_utf8_lossy(b).into_owned())
+                        .unwrap_or_default();
+                    events.push(make_history_event(
+                        ev_id,
+                        Some(ts),
+                        EVENT_TYPE_WORKFLOW_EXECUTION_CANCEL_REQUESTED,
+                        history_event::Attributes::WorkflowExecutionCancelRequestedEventAttributes(
+                            run_links
+                                .cancel_requests
+                                .and_then(|m| {
+                                    m.get(&(chunk.branch_id, step.step_seq))
+                                        .or_else(|| m.get(&(slot.key.branch_id, step.step_seq)))
+                                })
+                                .cloned()
+                                .unwrap_or(WorkflowExecutionCancelRequestedEventAttributes {
+                                    cause: cause_str,
+                                    external_initiated_event_id: 0,
+                                    external_workflow_execution: None,
+                                    identity: "flux-client".to_string(),
+                                }),
+                        ),
+                    ));
+                }
                 if pending_wft_sched_ts.is_none() {
                     pending_wft_sched_ts = Some(ts);
                 }
@@ -1769,19 +1994,30 @@ where
                     &mut wft_emitted_for_open_trigger,
                     cum_history_bytes,
                 );
-                events.push(make_history_event(
-                    next_event_id,
-                    Some(ts),
-                    EVENT_TYPE_WORKFLOW_EXECUTION_COMPLETED,
-                    history_event::Attributes::WorkflowExecutionCompletedEventAttributes(
-                        WorkflowExecutionCompletedEventAttributes {
-                            result: payloads_opt,
-                            workflow_task_completed_event_id: wft_comp_id,
-                            new_execution_run_id: run_links.next_execution_run_id.to_string(),
-                        },
-                    ),
-                ));
+                let ev_id = next_event_id;
                 next_event_id += 1;
+                if ev_id > min_eid {
+                    let raw_bytes = load_step_raw_bytes(
+                        step,
+                        tail_mode,
+                        is_terminal_step,
+                        &mut loaded_byte_len,
+                        &mut resolve_cas,
+                    );
+                    let payloads_opt = raw_bytes.as_deref().and_then(decode_stored_payloads);
+                    events.push(make_history_event(
+                        ev_id,
+                        Some(ts),
+                        EVENT_TYPE_WORKFLOW_EXECUTION_COMPLETED,
+                        history_event::Attributes::WorkflowExecutionCompletedEventAttributes(
+                            WorkflowExecutionCompletedEventAttributes {
+                                result: payloads_opt,
+                                workflow_task_completed_event_id: wft_comp_id,
+                                new_execution_run_id: run_links.next_execution_run_id.to_string(),
+                            },
+                        ),
+                    ));
+                }
                 saw_terminal_step = true;
             }
             FusedStepKind::WorkflowFailed => {
@@ -1794,36 +2030,46 @@ where
                     &mut wft_emitted_for_open_trigger,
                     cum_history_bytes,
                 );
-                let failure_obj = raw_bytes
-                    .as_deref()
-                    .and_then(|b| Failure::decode(b).ok())
-                    .unwrap_or_else(|| {
-                        let msg = raw_bytes
-                            .as_deref()
-                            .map(|b| String::from_utf8_lossy(b).into_owned())
-                            .unwrap_or_else(|| "workflow failed".to_string());
-                        default_application_failure(msg, "PythonSDK")
-                    });
-                let fail_retry_state = workflow_failure_retry_state(
-                    run_links.retry_policy,
-                    run_links.attempt,
-                    &failure_obj,
-                    !run_links.next_execution_run_id.is_empty(),
-                );
-                events.push(make_history_event(
-                    next_event_id,
-                    Some(ts),
-                    EVENT_TYPE_WORKFLOW_EXECUTION_FAILED,
-                    history_event::Attributes::WorkflowExecutionFailedEventAttributes(
-                        WorkflowExecutionFailedEventAttributes {
-                            failure: Some(failure_obj),
-                            retry_state: fail_retry_state,
-                            workflow_task_completed_event_id: wft_comp_id,
-                            new_execution_run_id: run_links.next_execution_run_id.to_string(),
-                        },
-                    ),
-                ));
+                let ev_id = next_event_id;
                 next_event_id += 1;
+                if ev_id > min_eid {
+                    let raw_bytes = load_step_raw_bytes(
+                        step,
+                        tail_mode,
+                        is_terminal_step,
+                        &mut loaded_byte_len,
+                        &mut resolve_cas,
+                    );
+                    let failure_obj = raw_bytes
+                        .as_deref()
+                        .and_then(|b| Failure::decode(b).ok())
+                        .unwrap_or_else(|| {
+                            let msg = raw_bytes
+                                .as_deref()
+                                .map(|b| String::from_utf8_lossy(b).into_owned())
+                                .unwrap_or_else(|| "workflow failed".to_string());
+                            default_application_failure(msg, "PythonSDK")
+                        });
+                    let fail_retry_state = workflow_failure_retry_state(
+                        run_links.retry_policy,
+                        run_links.attempt,
+                        &failure_obj,
+                        !run_links.next_execution_run_id.is_empty(),
+                    );
+                    events.push(make_history_event(
+                        ev_id,
+                        Some(ts),
+                        EVENT_TYPE_WORKFLOW_EXECUTION_FAILED,
+                        history_event::Attributes::WorkflowExecutionFailedEventAttributes(
+                            WorkflowExecutionFailedEventAttributes {
+                                failure: Some(failure_obj),
+                                retry_state: fail_retry_state,
+                                workflow_task_completed_event_id: wft_comp_id,
+                                new_execution_run_id: run_links.next_execution_run_id.to_string(),
+                            },
+                        ),
+                    ));
+                }
                 saw_terminal_step = true;
             }
             FusedStepKind::WorkflowCanceled => {
@@ -1836,67 +2082,100 @@ where
                     &mut wft_emitted_for_open_trigger,
                     cum_history_bytes,
                 );
-                events.push(make_history_event(
-                    next_event_id,
-                    Some(ts),
-                    EVENT_TYPE_WORKFLOW_EXECUTION_CANCELED,
-                    history_event::Attributes::WorkflowExecutionCanceledEventAttributes(
-                        WorkflowExecutionCanceledEventAttributes {
-                            workflow_task_completed_event_id: wft_comp_id,
-                            details: payloads_opt,
-                        },
-                    ),
-                ));
+                let ev_id = next_event_id;
                 next_event_id += 1;
+                if ev_id > min_eid {
+                    let raw_bytes = load_step_raw_bytes(
+                        step,
+                        tail_mode,
+                        is_terminal_step,
+                        &mut loaded_byte_len,
+                        &mut resolve_cas,
+                    );
+                    let payloads_opt = raw_bytes.as_deref().and_then(decode_stored_payloads);
+                    events.push(make_history_event(
+                        ev_id,
+                        Some(ts),
+                        EVENT_TYPE_WORKFLOW_EXECUTION_CANCELED,
+                        history_event::Attributes::WorkflowExecutionCanceledEventAttributes(
+                            WorkflowExecutionCanceledEventAttributes {
+                                workflow_task_completed_event_id: wft_comp_id,
+                                details: payloads_opt,
+                            },
+                        ),
+                    ));
+                }
                 saw_terminal_step = true;
             }
             FusedStepKind::WorkflowTerminated => {
-                let term_attrs = raw_bytes
-                    .as_deref()
-                    .and_then(|b| WorkflowExecutionTerminatedEventAttributes::decode(b).ok())
-                    .unwrap_or_else(|| WorkflowExecutionTerminatedEventAttributes {
-                        reason: raw_bytes
-                            .as_deref()
-                            .map(|b| String::from_utf8_lossy(b).into_owned())
-                            .unwrap_or_else(|| "terminated".to_string()),
-                        details: None,
-                        identity: "flux-server".to_string(),
-                    });
-                events.push(make_history_event(
-                    next_event_id,
-                    Some(ts),
-                    EVENT_TYPE_WORKFLOW_EXECUTION_TERMINATED,
-                    history_event::Attributes::WorkflowExecutionTerminatedEventAttributes(
-                        term_attrs,
-                    ),
-                ));
+                let ev_id = next_event_id;
                 next_event_id += 1;
+                if ev_id > min_eid {
+                    let raw_bytes = load_step_raw_bytes(
+                        step,
+                        tail_mode,
+                        is_terminal_step,
+                        &mut loaded_byte_len,
+                        &mut resolve_cas,
+                    );
+                    let term_attrs = raw_bytes
+                        .as_deref()
+                        .and_then(|b| WorkflowExecutionTerminatedEventAttributes::decode(b).ok())
+                        .unwrap_or_else(|| WorkflowExecutionTerminatedEventAttributes {
+                            reason: raw_bytes
+                                .as_deref()
+                                .map(|b| String::from_utf8_lossy(b).into_owned())
+                                .unwrap_or_else(|| "terminated".to_string()),
+                            details: None,
+                            identity: "flux-server".to_string(),
+                        });
+                    events.push(make_history_event(
+                        ev_id,
+                        Some(ts),
+                        EVENT_TYPE_WORKFLOW_EXECUTION_TERMINATED,
+                        history_event::Attributes::WorkflowExecutionTerminatedEventAttributes(
+                            term_attrs,
+                        ),
+                    ));
+                }
                 pending_wft_sched_ts = None;
                 has_open_wft_trigger = false;
                 wft_emitted_for_open_trigger = false;
                 saw_terminal_step = true;
             }
             FusedStepKind::WorkflowTimedOut => {
-                let mut to_attrs = raw_bytes
-                    .as_deref()
-                    .and_then(|b| WorkflowExecutionTimedOutEventAttributes::decode(b).ok())
-                    .unwrap_or(WorkflowExecutionTimedOutEventAttributes {
-                        retry_state: RETRY_STATE_TIMEOUT,
-                        new_execution_run_id: String::new(),
-                    });
-                if to_attrs.new_execution_run_id.is_empty()
-                    && !run_links.next_execution_run_id.is_empty()
-                {
-                    to_attrs.retry_state = 1; // RETRY_STATE_IN_PROGRESS
-                    to_attrs.new_execution_run_id = run_links.next_execution_run_id.to_string();
-                }
-                events.push(make_history_event(
-                    next_event_id,
-                    Some(ts),
-                    EVENT_TYPE_WORKFLOW_EXECUTION_TIMED_OUT,
-                    history_event::Attributes::WorkflowExecutionTimedOutEventAttributes(to_attrs),
-                ));
+                let ev_id = next_event_id;
                 next_event_id += 1;
+                if ev_id > min_eid {
+                    let raw_bytes = load_step_raw_bytes(
+                        step,
+                        tail_mode,
+                        is_terminal_step,
+                        &mut loaded_byte_len,
+                        &mut resolve_cas,
+                    );
+                    let mut to_attrs = raw_bytes
+                        .as_deref()
+                        .and_then(|b| WorkflowExecutionTimedOutEventAttributes::decode(b).ok())
+                        .unwrap_or(WorkflowExecutionTimedOutEventAttributes {
+                            retry_state: RETRY_STATE_TIMEOUT,
+                            new_execution_run_id: String::new(),
+                        });
+                    if to_attrs.new_execution_run_id.is_empty()
+                        && !run_links.next_execution_run_id.is_empty()
+                    {
+                        to_attrs.retry_state = 1; // RETRY_STATE_IN_PROGRESS
+                        to_attrs.new_execution_run_id = run_links.next_execution_run_id.to_string();
+                    }
+                    events.push(make_history_event(
+                        ev_id,
+                        Some(ts),
+                        EVENT_TYPE_WORKFLOW_EXECUTION_TIMED_OUT,
+                        history_event::Attributes::WorkflowExecutionTimedOutEventAttributes(
+                            to_attrs,
+                        ),
+                    ));
+                }
                 pending_wft_sched_ts = None;
                 has_open_wft_trigger = false;
                 wft_emitted_for_open_trigger = false;
@@ -1912,25 +2191,35 @@ where
                     &mut wft_emitted_for_open_trigger,
                     cum_history_bytes,
                 );
-                let cmd_attrs = raw_bytes
-                    .as_deref()
-                    .and_then(|b| RecordMarkerCommandAttributes::decode(b).ok())
-                    .unwrap_or_default();
-                events.push(make_history_event(
-                    next_event_id,
-                    Some(ts),
-                    EVENT_TYPE_MARKER_RECORDED,
-                    history_event::Attributes::MarkerRecordedEventAttributes(
-                        MarkerRecordedEventAttributes {
-                            marker_name: cmd_attrs.marker_name,
-                            details: cmd_attrs.details,
-                            workflow_task_completed_event_id: wft_comp_id,
-                            header: cmd_attrs.header,
-                            failure: cmd_attrs.failure,
-                        },
-                    ),
-                ));
+                let ev_id = next_event_id;
                 next_event_id += 1;
+                if ev_id > min_eid {
+                    let raw_bytes = load_step_raw_bytes(
+                        step,
+                        tail_mode,
+                        is_terminal_step,
+                        &mut loaded_byte_len,
+                        &mut resolve_cas,
+                    );
+                    let cmd_attrs = raw_bytes
+                        .as_deref()
+                        .and_then(|b| RecordMarkerCommandAttributes::decode(b).ok())
+                        .unwrap_or_default();
+                    events.push(make_history_event(
+                        ev_id,
+                        Some(ts),
+                        EVENT_TYPE_MARKER_RECORDED,
+                        history_event::Attributes::MarkerRecordedEventAttributes(
+                            MarkerRecordedEventAttributes {
+                                marker_name: cmd_attrs.marker_name,
+                                details: cmd_attrs.details,
+                                workflow_task_completed_event_id: wft_comp_id,
+                                header: cmd_attrs.header,
+                                failure: cmd_attrs.failure,
+                            },
+                        ),
+                    ));
+                }
             }
             FusedStepKind::UpsertSearchAttributes => {
                 let wft_comp_id = emit_or_reuse_wft(
@@ -1942,42 +2231,52 @@ where
                     &mut wft_emitted_for_open_trigger,
                     cum_history_bytes,
                 );
-                if let Some(memo_bytes) = raw_bytes
-                    .as_deref()
-                    .and_then(|b| b.strip_prefix(FLUX_MOD_PROPS_V1_PREFIX))
-                {
-                    let upserted_memo = Memo::decode(memo_bytes).ok();
-                    events.push(make_history_event(
-                        next_event_id,
-                        Some(ts),
-                        EVENT_TYPE_WORKFLOW_PROPERTIES_MODIFIED,
-                        history_event::Attributes::WorkflowPropertiesModifiedEventAttributes(
-                            WorkflowPropertiesModifiedEventAttributes {
-                                workflow_task_completed_event_id: wft_comp_id,
-                                upserted_memo,
-                            },
-                        ),
-                    ));
-                } else {
-                    let cmd_attrs = raw_bytes
-                        .as_deref()
-                        .and_then(|b| {
-                            UpsertWorkflowSearchAttributesCommandAttributes::decode(b).ok()
-                        })
-                        .unwrap_or_default();
-                    events.push(make_history_event(
-                        next_event_id,
-                        Some(ts),
-                        EVENT_TYPE_UPSERT_WORKFLOW_SEARCH_ATTRIBUTES,
-                        history_event::Attributes::UpsertWorkflowSearchAttributesEventAttributes(
-                            UpsertWorkflowSearchAttributesEventAttributes {
-                                workflow_task_completed_event_id: wft_comp_id,
-                                search_attributes: cmd_attrs.search_attributes,
-                            },
-                        ),
-                    ));
-                }
+                let ev_id = next_event_id;
                 next_event_id += 1;
+                if ev_id > min_eid {
+                    let raw_bytes = load_step_raw_bytes(
+                        step,
+                        tail_mode,
+                        is_terminal_step,
+                        &mut loaded_byte_len,
+                        &mut resolve_cas,
+                    );
+                    if let Some(memo_bytes) = raw_bytes
+                        .as_deref()
+                        .and_then(|b| b.strip_prefix(FLUX_MOD_PROPS_V1_PREFIX))
+                    {
+                        let upserted_memo = Memo::decode(memo_bytes).ok();
+                        events.push(make_history_event(
+                            ev_id,
+                            Some(ts),
+                            EVENT_TYPE_WORKFLOW_PROPERTIES_MODIFIED,
+                            history_event::Attributes::WorkflowPropertiesModifiedEventAttributes(
+                                WorkflowPropertiesModifiedEventAttributes {
+                                    workflow_task_completed_event_id: wft_comp_id,
+                                    upserted_memo,
+                                },
+                            ),
+                        ));
+                    } else {
+                        let cmd_attrs = raw_bytes
+                            .as_deref()
+                            .and_then(|b| {
+                                UpsertWorkflowSearchAttributesCommandAttributes::decode(b).ok()
+                            })
+                            .unwrap_or_default();
+                        events.push(make_history_event(
+                            ev_id,
+                            Some(ts),
+                            EVENT_TYPE_UPSERT_WORKFLOW_SEARCH_ATTRIBUTES,
+                            history_event::Attributes::UpsertWorkflowSearchAttributesEventAttributes(
+                                UpsertWorkflowSearchAttributesEventAttributes {
+                                    workflow_task_completed_event_id: wft_comp_id,
+                                    search_attributes: cmd_attrs.search_attributes,
+                                },
+                            ),
+                        ));
+                    }
+                }
             }
             FusedStepKind::WorkflowContinuedAsNew => {
                 let wft_comp_id = emit_or_reuse_wft(
@@ -1989,20 +2288,30 @@ where
                     &mut wft_emitted_for_open_trigger,
                     cum_history_bytes,
                 );
-                let mut can_attrs = raw_bytes
-                    .as_deref()
-                    .and_then(|b| WorkflowExecutionContinuedAsNewEventAttributes::decode(b).ok())
-                    .unwrap_or_default();
-                can_attrs.workflow_task_completed_event_id = wft_comp_id;
-                events.push(make_history_event(
-                    next_event_id,
-                    Some(ts),
-                    EVENT_TYPE_WORKFLOW_EXECUTION_CONTINUED_AS_NEW,
-                    history_event::Attributes::WorkflowExecutionContinuedAsNewEventAttributes(
-                        can_attrs,
-                    ),
-                ));
+                let ev_id = next_event_id;
                 next_event_id += 1;
+                if ev_id > min_eid {
+                    let raw_bytes = load_step_raw_bytes(
+                        step,
+                        tail_mode,
+                        is_terminal_step,
+                        &mut loaded_byte_len,
+                        &mut resolve_cas,
+                    );
+                    let mut can_attrs = raw_bytes
+                        .as_deref()
+                        .and_then(|b| WorkflowExecutionContinuedAsNewEventAttributes::decode(b).ok())
+                        .unwrap_or_default();
+                    can_attrs.workflow_task_completed_event_id = wft_comp_id;
+                    events.push(make_history_event(
+                        ev_id,
+                        Some(ts),
+                        EVENT_TYPE_WORKFLOW_EXECUTION_CONTINUED_AS_NEW,
+                        history_event::Attributes::WorkflowExecutionContinuedAsNewEventAttributes(
+                            can_attrs,
+                        ),
+                    ));
+                }
                 saw_terminal_step = true;
             }
             FusedStepKind::ActivityCancelRequested => {
@@ -2017,67 +2326,85 @@ where
                 );
                 let sched_id = scheduled_act_ids.get(&aid).copied().unwrap_or(1);
                 let req_eid = next_event_id;
-                act_cancel_req_ids.insert(aid, req_eid);
-                events.push(make_history_event(
-                    req_eid,
-                    Some(ts),
-                    EVENT_TYPE_ACTIVITY_TASK_CANCEL_REQUESTED,
-                    history_event::Attributes::ActivityTaskCancelRequestedEventAttributes(
-                        ActivityTaskCancelRequestedEventAttributes {
-                            scheduled_event_id: sched_id,
-                            workflow_task_completed_event_id: wft_comp_id,
-                        },
-                    ),
-                ));
                 next_event_id += 1;
+                act_cancel_req_ids.insert(aid, req_eid);
+                if req_eid > min_eid {
+                    events.push(make_history_event(
+                        req_eid,
+                        Some(ts),
+                        EVENT_TYPE_ACTIVITY_TASK_CANCEL_REQUESTED,
+                        history_event::Attributes::ActivityTaskCancelRequestedEventAttributes(
+                            ActivityTaskCancelRequestedEventAttributes {
+                                scheduled_event_id: sched_id,
+                                workflow_task_completed_event_id: wft_comp_id,
+                            },
+                        ),
+                    ));
+                }
             }
             FusedStepKind::ActivityCanceled => {
                 let sched_id = scheduled_act_ids.get(&aid).copied().unwrap_or(1);
-                let attempt_meta =
-                    activity_attempt_meta(&run_links, chunk.branch_id, slot.key.branch_id, aid);
-                let (started_identity, closing_identity) = activity_event_identities(attempt_meta);
                 let act_start_id = if was_act_started {
                     let sid = next_event_id;
-                    events.push(activity_started_event(
-                        sid,
-                        act_started_ts,
-                        sched_id,
-                        (clean_aux.max(1)) as i32,
-                        started_identity,
-                        attempt_meta.and_then(|m| m.retry_last_failure.as_ref()),
-                        None,
-                    ));
                     next_event_id += 1;
                     sid
                 } else {
                     0
                 };
-                let cancel_req_id = act_cancel_req_ids.get(&aid).copied().unwrap_or(sched_id);
-                // No worker holds an activity that never started: the workflow task that asked
-                // for the cancellation closes it, under that worker's identity.
-                let canceled_by = if was_act_started {
-                    closing_identity
-                } else {
-                    recorded_identity(step_worker.map(|w| w.identity.as_str()))
-                };
-                events.push(make_history_event(
-                    next_event_id,
-                    Some(ts),
-                    EVENT_TYPE_ACTIVITY_TASK_CANCELED,
-                    history_event::Attributes::ActivityTaskCanceledEventAttributes(
-                        ActivityTaskCanceledEventAttributes {
-                            details: payloads_opt.or_else(|| {
-                                (!was_act_started).then(activity_not_started_details)
-                            }),
-                            latest_cancel_requested_event_id: cancel_req_id,
-                            scheduled_event_id: sched_id,
-                            started_event_id: act_start_id,
-                            identity: canceled_by,
-                            ..Default::default()
-                        },
-                    ),
-                ));
+                let cancel_eid = next_event_id;
                 next_event_id += 1;
+                if (was_act_started && act_start_id > min_eid) || cancel_eid > min_eid {
+                    let attempt_meta =
+                        activity_attempt_meta(&run_links, chunk.branch_id, slot.key.branch_id, aid);
+                    let (started_identity, closing_identity) =
+                        activity_event_identities(attempt_meta);
+                    if was_act_started && act_start_id > min_eid {
+                        events.push(activity_started_event(
+                            act_start_id,
+                            act_started_ts,
+                            sched_id,
+                            (clean_aux.max(1)) as i32,
+                            started_identity,
+                            attempt_meta.and_then(|m| m.retry_last_failure.as_ref()),
+                            None,
+                        ));
+                    }
+                    if cancel_eid > min_eid {
+                        let raw_bytes = load_step_raw_bytes(
+                            step,
+                            tail_mode,
+                            is_terminal_step,
+                            &mut loaded_byte_len,
+                            &mut resolve_cas,
+                        );
+                        let payloads_opt = raw_bytes.as_deref().and_then(decode_stored_payloads);
+                        let cancel_req_id = act_cancel_req_ids.get(&aid).copied().unwrap_or(sched_id);
+                        // No worker holds an activity that never started: the workflow task that asked
+                        // for the cancellation closes it, under that worker's identity.
+                        let canceled_by = if was_act_started {
+                            closing_identity
+                        } else {
+                            recorded_identity(step_worker.map(|w| w.identity.as_str()))
+                        };
+                        events.push(make_history_event(
+                            cancel_eid,
+                            Some(ts),
+                            EVENT_TYPE_ACTIVITY_TASK_CANCELED,
+                            history_event::Attributes::ActivityTaskCanceledEventAttributes(
+                                ActivityTaskCanceledEventAttributes {
+                                    details: payloads_opt.or_else(|| {
+                                        (!was_act_started).then(activity_not_started_details)
+                                    }),
+                                    latest_cancel_requested_event_id: cancel_req_id,
+                                    scheduled_event_id: sched_id,
+                                    started_event_id: act_start_id,
+                                    identity: canceled_by,
+                                    ..Default::default()
+                                },
+                            ),
+                        ));
+                    }
+                }
                 if pending_wft_sched_ts.is_none() {
                     pending_wft_sched_ts = Some(ts);
                 }
@@ -2094,56 +2421,77 @@ where
                     &mut wft_emitted_for_open_trigger,
                     cum_history_bytes,
                 );
-                let cmd_attrs = raw_bytes
-                    .as_deref()
-                    .and_then(|b| StartChildWorkflowExecutionCommandAttributes::decode(b).ok())
-                    .unwrap_or_default();
                 let init_eid = next_event_id;
-                child_wf_event_ids.insert(aid, (init_eid, 0, wft_comp_id));
-                child_wf_init_meta.insert(
-                    aid,
-                    (
-                        cmd_attrs.namespace.clone(),
-                        cmd_attrs.workflow_id.clone(),
-                        cmd_attrs.workflow_type.clone(),
-                        cmd_attrs.header.clone(),
-                    ),
-                );
-                events.push(make_history_event(
-                    init_eid,
-                    Some(ts),
-                    EVENT_TYPE_START_CHILD_WORKFLOW_EXECUTION_INITIATED,
-                    history_event::Attributes::StartChildWorkflowExecutionInitiatedEventAttributes(
-                        child_initiated_attrs(
-                            cmd_attrs,
-                            wft_comp_id,
-                            run_links.namespace,
-                            &tq,
-                        ),
-                    ),
-                ));
                 next_event_id += 1;
+                child_wf_event_ids.insert(aid, (init_eid, 0, wft_comp_id));
+                if init_eid > min_eid {
+                    let raw_bytes = load_step_raw_bytes(
+                        step,
+                        tail_mode,
+                        is_terminal_step,
+                        &mut loaded_byte_len,
+                        &mut resolve_cas,
+                    );
+                    let cmd_attrs = raw_bytes
+                        .as_deref()
+                        .and_then(|b| StartChildWorkflowExecutionCommandAttributes::decode(b).ok())
+                        .unwrap_or_default();
+                    child_wf_init_meta.insert(
+                        aid,
+                        (
+                            cmd_attrs.namespace.clone(),
+                            cmd_attrs.workflow_id.clone(),
+                            cmd_attrs.workflow_type.clone(),
+                            cmd_attrs.header.clone(),
+                        ),
+                    );
+                    events.push(make_history_event(
+                        init_eid,
+                        Some(ts),
+                        EVENT_TYPE_START_CHILD_WORKFLOW_EXECUTION_INITIATED,
+                        history_event::Attributes::StartChildWorkflowExecutionInitiatedEventAttributes(
+                            child_initiated_attrs(
+                                cmd_attrs,
+                                wft_comp_id,
+                                run_links.namespace,
+                                &tq,
+                            ),
+                        ),
+                    ));
+                } else {
+                    child_wf_init_steps.insert(aid, *step);
+                }
             }
             FusedStepKind::ChildWorkflowStarted => {
                 let (init_id, _, init_wft_comp_id) =
                     child_wf_event_ids.get(&aid).copied().unwrap_or((1, 0, 1));
-                let mut st_attrs = raw_bytes
-                    .as_deref()
-                    .and_then(|b| ChildWorkflowExecutionStartedEventAttributes::decode(b).ok())
-                    .unwrap_or_default();
-                st_attrs.namespace_id = event_namespace_id(&st_attrs.namespace, &namespace_id);
-                st_attrs.initiated_event_id = init_id;
                 let st_eid = next_event_id;
-                child_wf_event_ids.insert(aid, (init_id, st_eid, init_wft_comp_id));
-                events.push(make_history_event(
-                    st_eid,
-                    Some(ts),
-                    EVENT_TYPE_CHILD_WORKFLOW_EXECUTION_STARTED,
-                    history_event::Attributes::ChildWorkflowExecutionStartedEventAttributes(
-                        st_attrs,
-                    ),
-                ));
                 next_event_id += 1;
+                child_wf_event_ids.insert(aid, (init_id, st_eid, init_wft_comp_id));
+                child_wf_init_steps.remove(&aid);
+                if st_eid > min_eid {
+                    let raw_bytes = load_step_raw_bytes(
+                        step,
+                        tail_mode,
+                        is_terminal_step,
+                        &mut loaded_byte_len,
+                        &mut resolve_cas,
+                    );
+                    let mut st_attrs = raw_bytes
+                        .as_deref()
+                        .and_then(|b| ChildWorkflowExecutionStartedEventAttributes::decode(b).ok())
+                        .unwrap_or_default();
+                    st_attrs.namespace_id = event_namespace_id(&st_attrs.namespace, &namespace_id);
+                    st_attrs.initiated_event_id = init_id;
+                    events.push(make_history_event(
+                        st_eid,
+                        Some(ts),
+                        EVENT_TYPE_CHILD_WORKFLOW_EXECUTION_STARTED,
+                        history_event::Attributes::ChildWorkflowExecutionStartedEventAttributes(
+                            st_attrs,
+                        ),
+                    ));
+                }
                 if pending_wft_sched_ts.is_none() {
                     pending_wft_sched_ts = Some(ts);
                 }
@@ -2155,22 +2503,34 @@ where
                     .get(&aid)
                     .copied()
                     .unwrap_or((1, 0, last_wft_comp_id.max(1)));
-                let mut sf_attrs = raw_bytes
-                    .as_deref()
-                    .and_then(|b| StartChildWorkflowExecutionFailedEventAttributes::decode(b).ok())
-                    .unwrap_or_default();
-                sf_attrs.namespace_id = event_namespace_id(&sf_attrs.namespace, &namespace_id);
-                sf_attrs.initiated_event_id = init_id;
-                sf_attrs.workflow_task_completed_event_id = init_wft_comp_id.max(1);
-                events.push(make_history_event(
-                    next_event_id,
-                    Some(ts),
-                    EVENT_TYPE_START_CHILD_WORKFLOW_EXECUTION_FAILED,
-                    history_event::Attributes::StartChildWorkflowExecutionFailedEventAttributes(
-                        sf_attrs,
-                    ),
-                ));
+                let ev_id = next_event_id;
                 next_event_id += 1;
+                if ev_id > min_eid {
+                    let raw_bytes = load_step_raw_bytes(
+                        step,
+                        tail_mode,
+                        is_terminal_step,
+                        &mut loaded_byte_len,
+                        &mut resolve_cas,
+                    );
+                    let mut sf_attrs = raw_bytes
+                        .as_deref()
+                        .and_then(|b| {
+                            StartChildWorkflowExecutionFailedEventAttributes::decode(b).ok()
+                        })
+                        .unwrap_or_default();
+                    sf_attrs.namespace_id = event_namespace_id(&sf_attrs.namespace, &namespace_id);
+                    sf_attrs.initiated_event_id = init_id;
+                    sf_attrs.workflow_task_completed_event_id = init_wft_comp_id.max(1);
+                    events.push(make_history_event(
+                        ev_id,
+                        Some(ts),
+                        EVENT_TYPE_START_CHILD_WORKFLOW_EXECUTION_FAILED,
+                        history_event::Attributes::StartChildWorkflowExecutionFailedEventAttributes(
+                            sf_attrs,
+                        ),
+                    ));
+                }
                 if pending_wft_sched_ts.is_none() {
                     pending_wft_sched_ts = Some(ts);
                 }
@@ -2180,59 +2540,79 @@ where
             FusedStepKind::ChildWorkflowCompleted => {
                 let (init_id, mut st_id, init_wft_comp_id) =
                     child_wf_event_ids.get(&aid).copied().unwrap_or((1, 0, 1));
-                let mut c_attrs = raw_bytes
-                    .as_deref()
-                    .and_then(|b| ChildWorkflowExecutionCompletedEventAttributes::decode(b).ok())
-                    .unwrap_or_default();
-                c_attrs.namespace_id = event_namespace_id(&c_attrs.namespace, &namespace_id);
-                if st_id == 0 {
-                    let (init_ns, init_wf, init_wt, init_hdr) = child_wf_init_meta
-                        .get(&aid)
-                        .cloned()
-                        .unwrap_or_default();
-                    let synth_eid = next_event_id;
-                    events.push(make_history_event(
-                        synth_eid,
-                        Some(ts),
-                        EVENT_TYPE_CHILD_WORKFLOW_EXECUTION_STARTED,
-                        history_event::Attributes::ChildWorkflowExecutionStartedEventAttributes(
-                            ChildWorkflowExecutionStartedEventAttributes {
-                                namespace: if !c_attrs.namespace.is_empty() {
-                                    c_attrs.namespace.clone()
-                                } else {
-                                    init_ns
-                                },
-                                initiated_event_id: init_id,
-                                workflow_execution: c_attrs.workflow_execution.clone().or_else(
-                                    || {
-                                        (!init_wf.is_empty()).then_some(WorkflowExecution {
-                                            workflow_id: init_wf,
-                                            run_id: String::new(),
-                                        })
-                                    },
-                                ),
-                                workflow_type: c_attrs.workflow_type.clone().or(init_wt),
-                                header: init_hdr,
-                                namespace_id: c_attrs.namespace_id.clone(),
-                                ..Default::default()
-                            },
-                        ),
-                    ));
+                let synth_start_eid = if st_id == 0 {
+                    let eid = next_event_id;
                     next_event_id += 1;
-                    st_id = synth_eid;
+                    st_id = eid;
                     child_wf_event_ids.insert(aid, (init_id, st_id, init_wft_comp_id));
-                }
-                c_attrs.initiated_event_id = init_id;
-                c_attrs.started_event_id = st_id;
-                events.push(make_history_event(
-                    next_event_id,
-                    Some(ts),
-                    EVENT_TYPE_CHILD_WORKFLOW_EXECUTION_COMPLETED,
-                    history_event::Attributes::ChildWorkflowExecutionCompletedEventAttributes(
-                        c_attrs,
-                    ),
-                ));
+                    Some(eid)
+                } else {
+                    None
+                };
+                let close_eid = next_event_id;
                 next_event_id += 1;
+                if synth_start_eid.is_some_and(|e| e > min_eid) || close_eid > min_eid {
+                    let raw_bytes = load_step_raw_bytes(
+                        step,
+                        tail_mode,
+                        is_terminal_step,
+                        &mut loaded_byte_len,
+                        &mut resolve_cas,
+                    );
+                    let mut c_attrs = raw_bytes
+                        .as_deref()
+                        .and_then(|b| ChildWorkflowExecutionCompletedEventAttributes::decode(b).ok())
+                        .unwrap_or_default();
+                    c_attrs.namespace_id = event_namespace_id(&c_attrs.namespace, &namespace_id);
+                    if let Some(synth_eid) = synth_start_eid.filter(|&e| e > min_eid) {
+                        let (init_ns, init_wf, init_wt, init_hdr) = resolve_child_init_meta(
+                            aid,
+                            tail_mode,
+                            &mut child_wf_init_meta,
+                            &child_wf_init_steps,
+                            &mut resolve_cas,
+                        );
+                        events.push(make_history_event(
+                            synth_eid,
+                            Some(ts),
+                            EVENT_TYPE_CHILD_WORKFLOW_EXECUTION_STARTED,
+                            history_event::Attributes::ChildWorkflowExecutionStartedEventAttributes(
+                                ChildWorkflowExecutionStartedEventAttributes {
+                                    namespace: if !c_attrs.namespace.is_empty() {
+                                        c_attrs.namespace.clone()
+                                    } else {
+                                        init_ns
+                                    },
+                                    initiated_event_id: init_id,
+                                    workflow_execution: c_attrs.workflow_execution.clone().or_else(
+                                        || {
+                                            (!init_wf.is_empty()).then_some(WorkflowExecution {
+                                                workflow_id: init_wf,
+                                                run_id: String::new(),
+                                            })
+                                        },
+                                    ),
+                                    workflow_type: c_attrs.workflow_type.clone().or(init_wt),
+                                    header: init_hdr,
+                                    namespace_id: c_attrs.namespace_id.clone(),
+                                    ..Default::default()
+                                },
+                            ),
+                        ));
+                    }
+                    if close_eid > min_eid {
+                        c_attrs.initiated_event_id = init_id;
+                        c_attrs.started_event_id = st_id;
+                        events.push(make_history_event(
+                            close_eid,
+                            Some(ts),
+                            EVENT_TYPE_CHILD_WORKFLOW_EXECUTION_COMPLETED,
+                            history_event::Attributes::ChildWorkflowExecutionCompletedEventAttributes(
+                                c_attrs,
+                            ),
+                        ));
+                    }
+                }
                 if pending_wft_sched_ts.is_none() {
                     pending_wft_sched_ts = Some(ts);
                 }
@@ -2242,57 +2622,79 @@ where
             FusedStepKind::ChildWorkflowFailed => {
                 let (init_id, mut st_id, init_wft_comp_id) =
                     child_wf_event_ids.get(&aid).copied().unwrap_or((1, 0, 1));
-                let mut f_attrs = raw_bytes
-                    .as_deref()
-                    .and_then(|b| ChildWorkflowExecutionFailedEventAttributes::decode(b).ok())
-                    .unwrap_or_default();
-                f_attrs.namespace_id = event_namespace_id(&f_attrs.namespace, &namespace_id);
-                if st_id == 0 {
-                    let (init_ns, init_wf, init_wt, init_hdr) = child_wf_init_meta
-                        .get(&aid)
-                        .cloned()
-                        .unwrap_or_default();
-                    let synth_eid = next_event_id;
-                    events.push(make_history_event(
-                        synth_eid,
-                        Some(ts),
-                        EVENT_TYPE_CHILD_WORKFLOW_EXECUTION_STARTED,
-                        history_event::Attributes::ChildWorkflowExecutionStartedEventAttributes(
-                            ChildWorkflowExecutionStartedEventAttributes {
-                                namespace: if !f_attrs.namespace.is_empty() {
-                                    f_attrs.namespace.clone()
-                                } else {
-                                    init_ns
-                                },
-                                initiated_event_id: init_id,
-                                workflow_execution: f_attrs.workflow_execution.clone().or_else(
-                                    || {
-                                        (!init_wf.is_empty()).then_some(WorkflowExecution {
-                                            workflow_id: init_wf,
-                                            run_id: String::new(),
-                                        })
-                                    },
-                                ),
-                                workflow_type: f_attrs.workflow_type.clone().or(init_wt),
-                                header: init_hdr,
-                                namespace_id: f_attrs.namespace_id.clone(),
-                                ..Default::default()
-                            },
-                        ),
-                    ));
+                let synth_start_eid = if st_id == 0 {
+                    let eid = next_event_id;
                     next_event_id += 1;
-                    st_id = synth_eid;
+                    st_id = eid;
                     child_wf_event_ids.insert(aid, (init_id, st_id, init_wft_comp_id));
-                }
-                f_attrs.initiated_event_id = init_id;
-                f_attrs.started_event_id = st_id;
-                events.push(make_history_event(
-                    next_event_id,
-                    Some(ts),
-                    EVENT_TYPE_CHILD_WORKFLOW_EXECUTION_FAILED,
-                    history_event::Attributes::ChildWorkflowExecutionFailedEventAttributes(f_attrs),
-                ));
+                    Some(eid)
+                } else {
+                    None
+                };
+                let close_eid = next_event_id;
                 next_event_id += 1;
+                if synth_start_eid.is_some_and(|e| e > min_eid) || close_eid > min_eid {
+                    let raw_bytes = load_step_raw_bytes(
+                        step,
+                        tail_mode,
+                        is_terminal_step,
+                        &mut loaded_byte_len,
+                        &mut resolve_cas,
+                    );
+                    let mut f_attrs = raw_bytes
+                        .as_deref()
+                        .and_then(|b| ChildWorkflowExecutionFailedEventAttributes::decode(b).ok())
+                        .unwrap_or_default();
+                    f_attrs.namespace_id = event_namespace_id(&f_attrs.namespace, &namespace_id);
+                    if let Some(synth_eid) = synth_start_eid.filter(|&e| e > min_eid) {
+                        let (init_ns, init_wf, init_wt, init_hdr) = resolve_child_init_meta(
+                            aid,
+                            tail_mode,
+                            &mut child_wf_init_meta,
+                            &child_wf_init_steps,
+                            &mut resolve_cas,
+                        );
+                        events.push(make_history_event(
+                            synth_eid,
+                            Some(ts),
+                            EVENT_TYPE_CHILD_WORKFLOW_EXECUTION_STARTED,
+                            history_event::Attributes::ChildWorkflowExecutionStartedEventAttributes(
+                                ChildWorkflowExecutionStartedEventAttributes {
+                                    namespace: if !f_attrs.namespace.is_empty() {
+                                        f_attrs.namespace.clone()
+                                    } else {
+                                        init_ns
+                                    },
+                                    initiated_event_id: init_id,
+                                    workflow_execution: f_attrs.workflow_execution.clone().or_else(
+                                        || {
+                                            (!init_wf.is_empty()).then_some(WorkflowExecution {
+                                                workflow_id: init_wf,
+                                                run_id: String::new(),
+                                            })
+                                        },
+                                    ),
+                                    workflow_type: f_attrs.workflow_type.clone().or(init_wt),
+                                    header: init_hdr,
+                                    namespace_id: f_attrs.namespace_id.clone(),
+                                    ..Default::default()
+                                },
+                            ),
+                        ));
+                    }
+                    if close_eid > min_eid {
+                        f_attrs.initiated_event_id = init_id;
+                        f_attrs.started_event_id = st_id;
+                        events.push(make_history_event(
+                            close_eid,
+                            Some(ts),
+                            EVENT_TYPE_CHILD_WORKFLOW_EXECUTION_FAILED,
+                            history_event::Attributes::ChildWorkflowExecutionFailedEventAttributes(
+                                f_attrs,
+                            ),
+                        ));
+                    }
+                }
                 if pending_wft_sched_ts.is_none() {
                     pending_wft_sched_ts = Some(ts);
                 }
@@ -2302,59 +2704,81 @@ where
             FusedStepKind::ChildWorkflowCanceled => {
                 let (init_id, mut st_id, init_wft_comp_id) =
                     child_wf_event_ids.get(&aid).copied().unwrap_or((1, 0, 1));
-                let mut can_attrs = raw_bytes
-                    .as_deref()
-                    .and_then(|b| ChildWorkflowExecutionCanceledEventAttributes::decode(b).ok())
-                    .unwrap_or_default();
-                can_attrs.namespace_id = event_namespace_id(&can_attrs.namespace, &namespace_id);
-                if st_id == 0 {
-                    let (init_ns, init_wf, init_wt, init_hdr) = child_wf_init_meta
-                        .get(&aid)
-                        .cloned()
-                        .unwrap_or_default();
-                    let synth_eid = next_event_id;
-                    events.push(make_history_event(
-                        synth_eid,
-                        Some(ts),
-                        EVENT_TYPE_CHILD_WORKFLOW_EXECUTION_STARTED,
-                        history_event::Attributes::ChildWorkflowExecutionStartedEventAttributes(
-                            ChildWorkflowExecutionStartedEventAttributes {
-                                namespace: if !can_attrs.namespace.is_empty() {
-                                    can_attrs.namespace.clone()
-                                } else {
-                                    init_ns
-                                },
-                                initiated_event_id: init_id,
-                                workflow_execution: can_attrs.workflow_execution.clone().or_else(
-                                    || {
-                                        (!init_wf.is_empty()).then_some(WorkflowExecution {
-                                            workflow_id: init_wf,
-                                            run_id: String::new(),
-                                        })
-                                    },
-                                ),
-                                workflow_type: can_attrs.workflow_type.clone().or(init_wt),
-                                header: init_hdr,
-                                namespace_id: can_attrs.namespace_id.clone(),
-                                ..Default::default()
-                            },
-                        ),
-                    ));
+                let synth_start_eid = if st_id == 0 {
+                    let eid = next_event_id;
                     next_event_id += 1;
-                    st_id = synth_eid;
+                    st_id = eid;
                     child_wf_event_ids.insert(aid, (init_id, st_id, init_wft_comp_id));
-                }
-                can_attrs.initiated_event_id = init_id;
-                can_attrs.started_event_id = st_id;
-                events.push(make_history_event(
-                    next_event_id,
-                    Some(ts),
-                    EVENT_TYPE_CHILD_WORKFLOW_EXECUTION_CANCELED,
-                    history_event::Attributes::ChildWorkflowExecutionCanceledEventAttributes(
-                        can_attrs,
-                    ),
-                ));
+                    Some(eid)
+                } else {
+                    None
+                };
+                let close_eid = next_event_id;
                 next_event_id += 1;
+                if synth_start_eid.is_some_and(|e| e > min_eid) || close_eid > min_eid {
+                    let raw_bytes = load_step_raw_bytes(
+                        step,
+                        tail_mode,
+                        is_terminal_step,
+                        &mut loaded_byte_len,
+                        &mut resolve_cas,
+                    );
+                    let mut can_attrs = raw_bytes
+                        .as_deref()
+                        .and_then(|b| ChildWorkflowExecutionCanceledEventAttributes::decode(b).ok())
+                        .unwrap_or_default();
+                    can_attrs.namespace_id =
+                        event_namespace_id(&can_attrs.namespace, &namespace_id);
+                    if let Some(synth_eid) = synth_start_eid.filter(|&e| e > min_eid) {
+                        let (init_ns, init_wf, init_wt, init_hdr) = resolve_child_init_meta(
+                            aid,
+                            tail_mode,
+                            &mut child_wf_init_meta,
+                            &child_wf_init_steps,
+                            &mut resolve_cas,
+                        );
+                        events.push(make_history_event(
+                            synth_eid,
+                            Some(ts),
+                            EVENT_TYPE_CHILD_WORKFLOW_EXECUTION_STARTED,
+                            history_event::Attributes::ChildWorkflowExecutionStartedEventAttributes(
+                                ChildWorkflowExecutionStartedEventAttributes {
+                                    namespace: if !can_attrs.namespace.is_empty() {
+                                        can_attrs.namespace.clone()
+                                    } else {
+                                        init_ns
+                                    },
+                                    initiated_event_id: init_id,
+                                    workflow_execution: can_attrs
+                                        .workflow_execution
+                                        .clone()
+                                        .or_else(|| {
+                                            (!init_wf.is_empty()).then_some(WorkflowExecution {
+                                                workflow_id: init_wf,
+                                                run_id: String::new(),
+                                            })
+                                        }),
+                                    workflow_type: can_attrs.workflow_type.clone().or(init_wt),
+                                    header: init_hdr,
+                                    namespace_id: can_attrs.namespace_id.clone(),
+                                    ..Default::default()
+                                },
+                            ),
+                        ));
+                    }
+                    if close_eid > min_eid {
+                        can_attrs.initiated_event_id = init_id;
+                        can_attrs.started_event_id = st_id;
+                        events.push(make_history_event(
+                            close_eid,
+                            Some(ts),
+                            EVENT_TYPE_CHILD_WORKFLOW_EXECUTION_CANCELED,
+                            history_event::Attributes::ChildWorkflowExecutionCanceledEventAttributes(
+                                can_attrs,
+                            ),
+                        ));
+                    }
+                }
                 if pending_wft_sched_ts.is_none() {
                     pending_wft_sched_ts = Some(ts);
                 }
@@ -2364,59 +2788,81 @@ where
             FusedStepKind::ChildWorkflowTerminated => {
                 let (init_id, mut st_id, init_wft_comp_id) =
                     child_wf_event_ids.get(&aid).copied().unwrap_or((1, 0, 1));
-                let mut t_attrs = raw_bytes
-                    .as_deref()
-                    .and_then(|b| ChildWorkflowExecutionTerminatedEventAttributes::decode(b).ok())
-                    .unwrap_or_default();
-                t_attrs.namespace_id = event_namespace_id(&t_attrs.namespace, &namespace_id);
-                if st_id == 0 {
-                    let (init_ns, init_wf, init_wt, init_hdr) = child_wf_init_meta
-                        .get(&aid)
-                        .cloned()
-                        .unwrap_or_default();
-                    let synth_eid = next_event_id;
-                    events.push(make_history_event(
-                        synth_eid,
-                        Some(ts),
-                        EVENT_TYPE_CHILD_WORKFLOW_EXECUTION_STARTED,
-                        history_event::Attributes::ChildWorkflowExecutionStartedEventAttributes(
-                            ChildWorkflowExecutionStartedEventAttributes {
-                                namespace: if !t_attrs.namespace.is_empty() {
-                                    t_attrs.namespace.clone()
-                                } else {
-                                    init_ns
-                                },
-                                initiated_event_id: init_id,
-                                workflow_execution: t_attrs.workflow_execution.clone().or_else(
-                                    || {
-                                        (!init_wf.is_empty()).then_some(WorkflowExecution {
-                                            workflow_id: init_wf,
-                                            run_id: String::new(),
-                                        })
-                                    },
-                                ),
-                                workflow_type: t_attrs.workflow_type.clone().or(init_wt),
-                                header: init_hdr,
-                                namespace_id: t_attrs.namespace_id.clone(),
-                                ..Default::default()
-                            },
-                        ),
-                    ));
+                let synth_start_eid = if st_id == 0 {
+                    let eid = next_event_id;
                     next_event_id += 1;
-                    st_id = synth_eid;
+                    st_id = eid;
                     child_wf_event_ids.insert(aid, (init_id, st_id, init_wft_comp_id));
-                }
-                t_attrs.initiated_event_id = init_id;
-                t_attrs.started_event_id = st_id;
-                events.push(make_history_event(
-                    next_event_id,
-                    Some(ts),
-                    EVENT_TYPE_CHILD_WORKFLOW_EXECUTION_TERMINATED,
-                    history_event::Attributes::ChildWorkflowExecutionTerminatedEventAttributes(
-                        t_attrs,
-                    ),
-                ));
+                    Some(eid)
+                } else {
+                    None
+                };
+                let close_eid = next_event_id;
                 next_event_id += 1;
+                if synth_start_eid.is_some_and(|e| e > min_eid) || close_eid > min_eid {
+                    let raw_bytes = load_step_raw_bytes(
+                        step,
+                        tail_mode,
+                        is_terminal_step,
+                        &mut loaded_byte_len,
+                        &mut resolve_cas,
+                    );
+                    let mut t_attrs = raw_bytes
+                        .as_deref()
+                        .and_then(|b| {
+                            ChildWorkflowExecutionTerminatedEventAttributes::decode(b).ok()
+                        })
+                        .unwrap_or_default();
+                    t_attrs.namespace_id = event_namespace_id(&t_attrs.namespace, &namespace_id);
+                    if let Some(synth_eid) = synth_start_eid.filter(|&e| e > min_eid) {
+                        let (init_ns, init_wf, init_wt, init_hdr) = resolve_child_init_meta(
+                            aid,
+                            tail_mode,
+                            &mut child_wf_init_meta,
+                            &child_wf_init_steps,
+                            &mut resolve_cas,
+                        );
+                        events.push(make_history_event(
+                            synth_eid,
+                            Some(ts),
+                            EVENT_TYPE_CHILD_WORKFLOW_EXECUTION_STARTED,
+                            history_event::Attributes::ChildWorkflowExecutionStartedEventAttributes(
+                                ChildWorkflowExecutionStartedEventAttributes {
+                                    namespace: if !t_attrs.namespace.is_empty() {
+                                        t_attrs.namespace.clone()
+                                    } else {
+                                        init_ns
+                                    },
+                                    initiated_event_id: init_id,
+                                    workflow_execution: t_attrs.workflow_execution.clone().or_else(
+                                        || {
+                                            (!init_wf.is_empty()).then_some(WorkflowExecution {
+                                                workflow_id: init_wf,
+                                                run_id: String::new(),
+                                            })
+                                        },
+                                    ),
+                                    workflow_type: t_attrs.workflow_type.clone().or(init_wt),
+                                    header: init_hdr,
+                                    namespace_id: t_attrs.namespace_id.clone(),
+                                    ..Default::default()
+                                },
+                            ),
+                        ));
+                    }
+                    if close_eid > min_eid {
+                        t_attrs.initiated_event_id = init_id;
+                        t_attrs.started_event_id = st_id;
+                        events.push(make_history_event(
+                            close_eid,
+                            Some(ts),
+                            EVENT_TYPE_CHILD_WORKFLOW_EXECUTION_TERMINATED,
+                            history_event::Attributes::ChildWorkflowExecutionTerminatedEventAttributes(
+                                t_attrs,
+                            ),
+                        ));
+                    }
+                }
                 if pending_wft_sched_ts.is_none() {
                     pending_wft_sched_ts = Some(ts);
                 }
@@ -2426,62 +2872,83 @@ where
             FusedStepKind::ChildWorkflowTimedOut => {
                 let (init_id, mut st_id, init_wft_comp_id) =
                     child_wf_event_ids.get(&aid).copied().unwrap_or((1, 0, 1));
-                let mut to_attrs = raw_bytes
-                    .as_deref()
-                    .and_then(|b| ChildWorkflowExecutionTimedOutEventAttributes::decode(b).ok())
-                    .unwrap_or_default();
-                to_attrs.namespace_id = event_namespace_id(&to_attrs.namespace, &namespace_id);
-                if st_id == 0 {
-                    let (init_ns, init_wf, init_wt, init_hdr) = child_wf_init_meta
-                        .get(&aid)
-                        .cloned()
-                        .unwrap_or_default();
-                    let synth_eid = next_event_id;
-                    events.push(make_history_event(
-                        synth_eid,
-                        Some(ts),
-                        EVENT_TYPE_CHILD_WORKFLOW_EXECUTION_STARTED,
-                        history_event::Attributes::ChildWorkflowExecutionStartedEventAttributes(
-                            ChildWorkflowExecutionStartedEventAttributes {
-                                namespace: if !to_attrs.namespace.is_empty() {
-                                    to_attrs.namespace.clone()
-                                } else {
-                                    init_ns
-                                },
-                                initiated_event_id: init_id,
-                                workflow_execution: to_attrs.workflow_execution.clone().or_else(
-                                    || {
-                                        (!init_wf.is_empty()).then_some(WorkflowExecution {
-                                            workflow_id: init_wf,
-                                            run_id: String::new(),
-                                        })
-                                    },
-                                ),
-                                workflow_type: to_attrs.workflow_type.clone().or(init_wt),
-                                header: init_hdr,
-                                namespace_id: to_attrs.namespace_id.clone(),
-                                ..Default::default()
-                            },
-                        ),
-                    ));
+                let synth_start_eid = if st_id == 0 {
+                    let eid = next_event_id;
                     next_event_id += 1;
-                    st_id = synth_eid;
+                    st_id = eid;
                     child_wf_event_ids.insert(aid, (init_id, st_id, init_wft_comp_id));
-                }
-                to_attrs.initiated_event_id = init_id;
-                to_attrs.started_event_id = st_id;
-                if to_attrs.retry_state == 0 {
-                    to_attrs.retry_state = RETRY_STATE_TIMEOUT;
-                }
-                events.push(make_history_event(
-                    next_event_id,
-                    Some(ts),
-                    EVENT_TYPE_CHILD_WORKFLOW_EXECUTION_TIMED_OUT,
-                    history_event::Attributes::ChildWorkflowExecutionTimedOutEventAttributes(
-                        to_attrs,
-                    ),
-                ));
+                    Some(eid)
+                } else {
+                    None
+                };
+                let close_eid = next_event_id;
                 next_event_id += 1;
+                if synth_start_eid.is_some_and(|e| e > min_eid) || close_eid > min_eid {
+                    let raw_bytes = load_step_raw_bytes(
+                        step,
+                        tail_mode,
+                        is_terminal_step,
+                        &mut loaded_byte_len,
+                        &mut resolve_cas,
+                    );
+                    let mut to_attrs = raw_bytes
+                        .as_deref()
+                        .and_then(|b| ChildWorkflowExecutionTimedOutEventAttributes::decode(b).ok())
+                        .unwrap_or_default();
+                    to_attrs.namespace_id = event_namespace_id(&to_attrs.namespace, &namespace_id);
+                    if let Some(synth_eid) = synth_start_eid.filter(|&e| e > min_eid) {
+                        let (init_ns, init_wf, init_wt, init_hdr) = resolve_child_init_meta(
+                            aid,
+                            tail_mode,
+                            &mut child_wf_init_meta,
+                            &child_wf_init_steps,
+                            &mut resolve_cas,
+                        );
+                        events.push(make_history_event(
+                            synth_eid,
+                            Some(ts),
+                            EVENT_TYPE_CHILD_WORKFLOW_EXECUTION_STARTED,
+                            history_event::Attributes::ChildWorkflowExecutionStartedEventAttributes(
+                                ChildWorkflowExecutionStartedEventAttributes {
+                                    namespace: if !to_attrs.namespace.is_empty() {
+                                        to_attrs.namespace.clone()
+                                    } else {
+                                        init_ns
+                                    },
+                                    initiated_event_id: init_id,
+                                    workflow_execution: to_attrs
+                                        .workflow_execution
+                                        .clone()
+                                        .or_else(|| {
+                                            (!init_wf.is_empty()).then_some(WorkflowExecution {
+                                                workflow_id: init_wf,
+                                                run_id: String::new(),
+                                            })
+                                        }),
+                                    workflow_type: to_attrs.workflow_type.clone().or(init_wt),
+                                    header: init_hdr,
+                                    namespace_id: to_attrs.namespace_id.clone(),
+                                    ..Default::default()
+                                },
+                            ),
+                        ));
+                    }
+                    if close_eid > min_eid {
+                        to_attrs.initiated_event_id = init_id;
+                        to_attrs.started_event_id = st_id;
+                        if to_attrs.retry_state == 0 {
+                            to_attrs.retry_state = RETRY_STATE_TIMEOUT;
+                        }
+                        events.push(make_history_event(
+                            close_eid,
+                            Some(ts),
+                            EVENT_TYPE_CHILD_WORKFLOW_EXECUTION_TIMED_OUT,
+                            history_event::Attributes::ChildWorkflowExecutionTimedOutEventAttributes(
+                                to_attrs,
+                            ),
+                        ));
+                    }
+                }
                 if pending_wft_sched_ts.is_none() {
                     pending_wft_sched_ts = Some(ts);
                 }
@@ -2498,59 +2965,81 @@ where
                     &mut wft_emitted_for_open_trigger,
                     cum_history_bytes,
                 );
-                let cmd_attrs = raw_bytes
-                    .as_deref()
-                    .and_then(|b| {
-                        RequestCancelExternalWorkflowExecutionCommandAttributes::decode(b).ok()
-                    })
-                    .unwrap_or_default();
                 let init_eid = next_event_id;
-                cancel_ext_init_ids.insert(aid, (init_eid, wft_comp_id));
-                let target_execution = WorkflowExecution {
-                    workflow_id: cmd_attrs.workflow_id,
-                    run_id: cmd_attrs.run_id,
-                };
-                cancel_ext_targets.insert(aid, target_execution.clone());
-                events.push(make_history_event(
-                    init_eid,
-                    Some(ts),
-                    EVENT_TYPE_REQUEST_CANCEL_EXTERNAL_WORKFLOW_EXECUTION_INITIATED,
-                    history_event::Attributes::RequestCancelExternalWorkflowExecutionInitiatedEventAttributes(
-                        RequestCancelExternalWorkflowExecutionInitiatedEventAttributes {
-                            workflow_task_completed_event_id: wft_comp_id,
-                            namespace_id: event_namespace_id(&cmd_attrs.namespace, &namespace_id),
-                            namespace: cmd_attrs.namespace,
-                            workflow_execution: Some(target_execution),
-                            control: cmd_attrs.control,
-                            child_workflow_only: cmd_attrs.child_workflow_only,
-                            reason: cmd_attrs.reason,
-                        },
-                    ),
-                ));
                 next_event_id += 1;
+                cancel_ext_init_ids.insert(aid, (init_eid, wft_comp_id));
+                if init_eid > min_eid {
+                    let raw_bytes = load_step_raw_bytes(
+                        step,
+                        tail_mode,
+                        is_terminal_step,
+                        &mut loaded_byte_len,
+                        &mut resolve_cas,
+                    );
+                    let cmd_attrs = raw_bytes
+                        .as_deref()
+                        .and_then(|b| {
+                            RequestCancelExternalWorkflowExecutionCommandAttributes::decode(b).ok()
+                        })
+                        .unwrap_or_default();
+                    let target_execution = WorkflowExecution {
+                        workflow_id: cmd_attrs.workflow_id,
+                        run_id: cmd_attrs.run_id,
+                    };
+                    cancel_ext_targets.insert(aid, target_execution.clone());
+                    events.push(make_history_event(
+                        init_eid,
+                        Some(ts),
+                        EVENT_TYPE_REQUEST_CANCEL_EXTERNAL_WORKFLOW_EXECUTION_INITIATED,
+                        history_event::Attributes::RequestCancelExternalWorkflowExecutionInitiatedEventAttributes(
+                            RequestCancelExternalWorkflowExecutionInitiatedEventAttributes {
+                                workflow_task_completed_event_id: wft_comp_id,
+                                namespace_id: event_namespace_id(&cmd_attrs.namespace, &namespace_id),
+                                namespace: cmd_attrs.namespace,
+                                workflow_execution: Some(target_execution),
+                                control: cmd_attrs.control,
+                                child_workflow_only: cmd_attrs.child_workflow_only,
+                                reason: cmd_attrs.reason,
+                            },
+                        ),
+                    ));
+                } else {
+                    cancel_ext_init_steps.insert(aid, *step);
+                }
             }
             FusedStepKind::CancelExternalFailed => {
                 let (init_id, _) = cancel_ext_init_ids.get(&aid).copied().unwrap_or((1, 1));
-                let mut fail_attrs = raw_bytes
-                    .as_deref()
-                    .and_then(|b| {
-                        RequestCancelExternalWorkflowExecutionFailedEventAttributes::decode(b).ok()
-                    })
-                    .unwrap_or_default();
-                fail_attrs.initiated_event_id = init_id;
-                // Temporal stopped filling this deprecated field.
-                fail_attrs.workflow_task_completed_event_id = 0;
-                fail_attrs.namespace_id =
-                    event_namespace_id(&fail_attrs.namespace, &namespace_id);
-                events.push(make_history_event(
-                    next_event_id,
-                    Some(ts),
-                    EVENT_TYPE_REQUEST_CANCEL_EXTERNAL_WORKFLOW_EXECUTION_FAILED,
-                    history_event::Attributes::RequestCancelExternalWorkflowExecutionFailedEventAttributes(
-                        fail_attrs,
-                    ),
-                ));
+                let ev_id = next_event_id;
                 next_event_id += 1;
+                if ev_id > min_eid {
+                    let raw_bytes = load_step_raw_bytes(
+                        step,
+                        tail_mode,
+                        is_terminal_step,
+                        &mut loaded_byte_len,
+                        &mut resolve_cas,
+                    );
+                    let mut fail_attrs = raw_bytes
+                        .as_deref()
+                        .and_then(|b| {
+                            RequestCancelExternalWorkflowExecutionFailedEventAttributes::decode(b)
+                                .ok()
+                        })
+                        .unwrap_or_default();
+                    fail_attrs.initiated_event_id = init_id;
+                    // Temporal stopped filling this deprecated field.
+                    fail_attrs.workflow_task_completed_event_id = 0;
+                    fail_attrs.namespace_id =
+                        event_namespace_id(&fail_attrs.namespace, &namespace_id);
+                    events.push(make_history_event(
+                        ev_id,
+                        Some(ts),
+                        EVENT_TYPE_REQUEST_CANCEL_EXTERNAL_WORKFLOW_EXECUTION_FAILED,
+                        history_event::Attributes::RequestCancelExternalWorkflowExecutionFailedEventAttributes(
+                            fail_attrs,
+                        ),
+                    ));
+                }
                 if pending_wft_sched_ts.is_none() {
                     pending_wft_sched_ts = Some(ts);
                 }
@@ -2559,28 +3048,45 @@ where
             }
             FusedStepKind::ExternalWorkflowCancelRequested => {
                 let (init_id, _) = cancel_ext_init_ids.get(&aid).copied().unwrap_or((1, 1));
-                let mut ext_attrs = raw_bytes
-                    .as_deref()
-                    .and_then(|b| {
-                        ExternalWorkflowExecutionCancelRequestedEventAttributes::decode(b).ok()
-                    })
-                    .unwrap_or_default();
-                ext_attrs.initiated_event_id = init_id;
-                ext_attrs.namespace_id = event_namespace_id(&ext_attrs.namespace, &namespace_id);
-                // The event names the execution as the command did: with no run id when the
-                // workflow asked for whichever run is current.
-                if let Some(target) = cancel_ext_targets.get(&aid) {
-                    ext_attrs.workflow_execution = Some(target.clone());
-                }
-                events.push(make_history_event(
-                    next_event_id,
-                    Some(ts),
-                    EVENT_TYPE_EXTERNAL_WORKFLOW_EXECUTION_CANCEL_REQUESTED,
-                    history_event::Attributes::ExternalWorkflowExecutionCancelRequestedEventAttributes(
-                        ext_attrs,
-                    ),
-                ));
+                let ev_id = next_event_id;
                 next_event_id += 1;
+                if ev_id > min_eid {
+                    let raw_bytes = load_step_raw_bytes(
+                        step,
+                        tail_mode,
+                        is_terminal_step,
+                        &mut loaded_byte_len,
+                        &mut resolve_cas,
+                    );
+                    let mut ext_attrs = raw_bytes
+                        .as_deref()
+                        .and_then(|b| {
+                            ExternalWorkflowExecutionCancelRequestedEventAttributes::decode(b).ok()
+                        })
+                        .unwrap_or_default();
+                    ext_attrs.initiated_event_id = init_id;
+                    ext_attrs.namespace_id =
+                        event_namespace_id(&ext_attrs.namespace, &namespace_id);
+                    // The event names the execution as the command did: with no run id when the
+                    // workflow asked for whichever run is current.
+                    if let Some(target) = resolve_cancel_ext_target(
+                        aid,
+                        tail_mode,
+                        &mut cancel_ext_targets,
+                        &cancel_ext_init_steps,
+                        &mut resolve_cas,
+                    ) {
+                        ext_attrs.workflow_execution = Some(target);
+                    }
+                    events.push(make_history_event(
+                        ev_id,
+                        Some(ts),
+                        EVENT_TYPE_EXTERNAL_WORKFLOW_EXECUTION_CANCEL_REQUESTED,
+                        history_event::Attributes::ExternalWorkflowExecutionCancelRequestedEventAttributes(
+                            ext_attrs,
+                        ),
+                    ));
+                }
                 if pending_wft_sched_ts.is_none() {
                     pending_wft_sched_ts = Some(ts);
                 }
@@ -2597,55 +3103,77 @@ where
                     &mut wft_emitted_for_open_trigger,
                     cum_history_bytes,
                 );
-                let cmd_attrs = raw_bytes
-                    .as_deref()
-                    .and_then(|b| SignalExternalWorkflowExecutionCommandAttributes::decode(b).ok())
-                    .unwrap_or_default();
                 let init_eid = next_event_id;
-                sig_ext_init_ids.insert(aid, (init_eid, wft_comp_id));
-                let sig_ext_namespace_id = event_namespace_id(&cmd_attrs.namespace, &namespace_id);
-                events.push(make_history_event(
-                    init_eid,
-                    Some(ts),
-                    EVENT_TYPE_SIGNAL_EXTERNAL_WORKFLOW_EXECUTION_INITIATED,
-                    history_event::Attributes::SignalExternalWorkflowExecutionInitiatedEventAttributes(
-                        SignalExternalWorkflowExecutionInitiatedEventAttributes {
-                            workflow_task_completed_event_id: wft_comp_id,
-                            namespace: cmd_attrs.namespace,
-                            workflow_execution: cmd_attrs.execution,
-                            signal_name: cmd_attrs.signal_name,
-                            input: cmd_attrs.input,
-                            control: cmd_attrs.control,
-                            child_workflow_only: cmd_attrs.child_workflow_only,
-                            header: cmd_attrs.header,
-                            namespace_id: sig_ext_namespace_id,
-                        },
-                    ),
-                ));
                 next_event_id += 1;
+                sig_ext_init_ids.insert(aid, (init_eid, wft_comp_id));
+                if init_eid > min_eid {
+                    let raw_bytes = load_step_raw_bytes(
+                        step,
+                        tail_mode,
+                        is_terminal_step,
+                        &mut loaded_byte_len,
+                        &mut resolve_cas,
+                    );
+                    let cmd_attrs = raw_bytes
+                        .as_deref()
+                        .and_then(|b| {
+                            SignalExternalWorkflowExecutionCommandAttributes::decode(b).ok()
+                        })
+                        .unwrap_or_default();
+                    let sig_ext_namespace_id =
+                        event_namespace_id(&cmd_attrs.namespace, &namespace_id);
+                    events.push(make_history_event(
+                        init_eid,
+                        Some(ts),
+                        EVENT_TYPE_SIGNAL_EXTERNAL_WORKFLOW_EXECUTION_INITIATED,
+                        history_event::Attributes::SignalExternalWorkflowExecutionInitiatedEventAttributes(
+                            SignalExternalWorkflowExecutionInitiatedEventAttributes {
+                                workflow_task_completed_event_id: wft_comp_id,
+                                namespace: cmd_attrs.namespace,
+                                workflow_execution: cmd_attrs.execution,
+                                signal_name: cmd_attrs.signal_name,
+                                input: cmd_attrs.input,
+                                control: cmd_attrs.control,
+                                child_workflow_only: cmd_attrs.child_workflow_only,
+                                header: cmd_attrs.header,
+                                namespace_id: sig_ext_namespace_id,
+                            },
+                        ),
+                    ));
+                }
             }
             FusedStepKind::SignalExternalFailed => {
                 let (init_id, _) = sig_ext_init_ids.get(&aid).copied().unwrap_or((1, 1));
-                let mut fail_attrs = raw_bytes
-                    .as_deref()
-                    .and_then(|b| {
-                        SignalExternalWorkflowExecutionFailedEventAttributes::decode(b).ok()
-                    })
-                    .unwrap_or_default();
-                fail_attrs.initiated_event_id = init_id;
-                // Temporal stopped filling this deprecated field.
-                fail_attrs.workflow_task_completed_event_id = 0;
-                fail_attrs.namespace_id =
-                    event_namespace_id(&fail_attrs.namespace, &namespace_id);
-                events.push(make_history_event(
-                    next_event_id,
-                    Some(ts),
-                    EVENT_TYPE_SIGNAL_EXTERNAL_WORKFLOW_EXECUTION_FAILED,
-                    history_event::Attributes::SignalExternalWorkflowExecutionFailedEventAttributes(
-                        fail_attrs,
-                    ),
-                ));
+                let ev_id = next_event_id;
                 next_event_id += 1;
+                if ev_id > min_eid {
+                    let raw_bytes = load_step_raw_bytes(
+                        step,
+                        tail_mode,
+                        is_terminal_step,
+                        &mut loaded_byte_len,
+                        &mut resolve_cas,
+                    );
+                    let mut fail_attrs = raw_bytes
+                        .as_deref()
+                        .and_then(|b| {
+                            SignalExternalWorkflowExecutionFailedEventAttributes::decode(b).ok()
+                        })
+                        .unwrap_or_default();
+                    fail_attrs.initiated_event_id = init_id;
+                    // Temporal stopped filling this deprecated field.
+                    fail_attrs.workflow_task_completed_event_id = 0;
+                    fail_attrs.namespace_id =
+                        event_namespace_id(&fail_attrs.namespace, &namespace_id);
+                    events.push(make_history_event(
+                        ev_id,
+                        Some(ts),
+                        EVENT_TYPE_SIGNAL_EXTERNAL_WORKFLOW_EXECUTION_FAILED,
+                        history_event::Attributes::SignalExternalWorkflowExecutionFailedEventAttributes(
+                            fail_attrs,
+                        ),
+                    ));
+                }
                 if pending_wft_sched_ts.is_none() {
                     pending_wft_sched_ts = Some(ts);
                 }
@@ -2654,21 +3182,34 @@ where
             }
             FusedStepKind::ExternalWorkflowSignaled => {
                 let (init_id, _) = sig_ext_init_ids.get(&aid).copied().unwrap_or((1, 1));
-                let mut ext_attrs = raw_bytes
-                    .as_deref()
-                    .and_then(|b| ExternalWorkflowExecutionSignaledEventAttributes::decode(b).ok())
-                    .unwrap_or_default();
-                ext_attrs.initiated_event_id = init_id;
-                ext_attrs.namespace_id = event_namespace_id(&ext_attrs.namespace, &namespace_id);
-                events.push(make_history_event(
-                    next_event_id,
-                    Some(ts),
-                    EVENT_TYPE_EXTERNAL_WORKFLOW_EXECUTION_SIGNALED,
-                    history_event::Attributes::ExternalWorkflowExecutionSignaledEventAttributes(
-                        ext_attrs,
-                    ),
-                ));
+                let ev_id = next_event_id;
                 next_event_id += 1;
+                if ev_id > min_eid {
+                    let raw_bytes = load_step_raw_bytes(
+                        step,
+                        tail_mode,
+                        is_terminal_step,
+                        &mut loaded_byte_len,
+                        &mut resolve_cas,
+                    );
+                    let mut ext_attrs = raw_bytes
+                        .as_deref()
+                        .and_then(|b| {
+                            ExternalWorkflowExecutionSignaledEventAttributes::decode(b).ok()
+                        })
+                        .unwrap_or_default();
+                    ext_attrs.initiated_event_id = init_id;
+                    ext_attrs.namespace_id =
+                        event_namespace_id(&ext_attrs.namespace, &namespace_id);
+                    events.push(make_history_event(
+                        ev_id,
+                        Some(ts),
+                        EVENT_TYPE_EXTERNAL_WORKFLOW_EXECUTION_SIGNALED,
+                        history_event::Attributes::ExternalWorkflowExecutionSignaledEventAttributes(
+                            ext_attrs,
+                        ),
+                    ));
+                }
                 if pending_wft_sched_ts.is_none() {
                     pending_wft_sched_ts = Some(ts);
                 }
@@ -2685,26 +3226,37 @@ where
                     &mut wft_emitted_for_open_trigger,
                     cum_history_bytes,
                 );
-                let mut acc_attrs = raw_bytes
-                    .as_deref()
-                    .and_then(|b| WorkflowExecutionUpdateAcceptedEventAttributes::decode(b).ok())
-                    .unwrap_or_default();
-                // An acceptance that did not echo the request's sequencing id was delivered by
-                // this workflow task, whose scheduling is the event Temporal sequences it after.
-                if acc_attrs.accepted_request_sequencing_event_id <= 0 {
-                    acc_attrs.accepted_request_sequencing_event_id = last_wft_sched_id.max(1);
-                }
                 let acc_eid = next_event_id;
-                upd_accepted_ids.insert(aid, acc_eid);
-                events.push(make_history_event(
-                    acc_eid,
-                    Some(ts),
-                    EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ACCEPTED,
-                    history_event::Attributes::WorkflowExecutionUpdateAcceptedEventAttributes(
-                        acc_attrs,
-                    ),
-                ));
                 next_event_id += 1;
+                upd_accepted_ids.insert(aid, acc_eid);
+                if acc_eid > min_eid {
+                    let raw_bytes = load_step_raw_bytes(
+                        step,
+                        tail_mode,
+                        is_terminal_step,
+                        &mut loaded_byte_len,
+                        &mut resolve_cas,
+                    );
+                    let mut acc_attrs = raw_bytes
+                        .as_deref()
+                        .and_then(|b| {
+                            WorkflowExecutionUpdateAcceptedEventAttributes::decode(b).ok()
+                        })
+                        .unwrap_or_default();
+                    // An acceptance that did not echo the request's sequencing id was delivered by
+                    // this workflow task, whose scheduling is the event Temporal sequences it after.
+                    if acc_attrs.accepted_request_sequencing_event_id <= 0 {
+                        acc_attrs.accepted_request_sequencing_event_id = last_wft_sched_id.max(1);
+                    }
+                    events.push(make_history_event(
+                        acc_eid,
+                        Some(ts),
+                        EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ACCEPTED,
+                        history_event::Attributes::WorkflowExecutionUpdateAcceptedEventAttributes(
+                            acc_attrs,
+                        ),
+                    ));
+                }
             }
             FusedStepKind::WorkflowUpdateCompleted => {
                 let _ = emit_or_reuse_wft(
@@ -2716,24 +3268,42 @@ where
                     &mut wft_emitted_for_open_trigger,
                     cum_history_bytes,
                 );
-                let mut comp_attrs = raw_bytes
-                    .as_deref()
-                    .and_then(|b| WorkflowExecutionUpdateCompletedEventAttributes::decode(b).ok())
-                    .unwrap_or_default();
-                comp_attrs.accepted_event_id = upd_accepted_ids.get(&aid).copied().unwrap_or(1);
-                events.push(make_history_event(
-                    next_event_id,
-                    Some(ts),
-                    EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_COMPLETED,
-                    history_event::Attributes::WorkflowExecutionUpdateCompletedEventAttributes(
-                        comp_attrs,
-                    ),
-                ));
+                let comp_eid = next_event_id;
                 next_event_id += 1;
+                if comp_eid > min_eid {
+                    let raw_bytes = load_step_raw_bytes(
+                        step,
+                        tail_mode,
+                        is_terminal_step,
+                        &mut loaded_byte_len,
+                        &mut resolve_cas,
+                    );
+                    let mut comp_attrs = raw_bytes
+                        .as_deref()
+                        .and_then(|b| {
+                            WorkflowExecutionUpdateCompletedEventAttributes::decode(b).ok()
+                        })
+                        .unwrap_or_default();
+                    comp_attrs.accepted_event_id =
+                        upd_accepted_ids.get(&aid).copied().unwrap_or(1);
+                    events.push(make_history_event(
+                        comp_eid,
+                        Some(ts),
+                        EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_COMPLETED,
+                        history_event::Attributes::WorkflowExecutionUpdateCompletedEventAttributes(
+                            comp_attrs,
+                        ),
+                    ));
+                }
             }
         }
 
-        if is_command_step {
+        if is_command_step && events.len() > events_len_before_step {
+            let step_meta_opt = run_links.step_cmd_meta.and_then(|m| {
+                m.get(&(chunk.branch_id, step.step_seq))
+                    .or_else(|| m.get(&(slot.key.branch_id, step.step_seq)))
+                    .or_else(|| m.get(&(0, step.step_seq)))
+            });
             if let Some(sm) = step_meta_opt {
                 if let Some(cmd_ev) = events[events_len_before_step..].last_mut() {
                     if sm.user_metadata.is_some() {
@@ -2744,8 +3314,10 @@ where
                     }
                 }
             }
-            cum_history_bytes = cum_history_bytes.saturating_add(step_payload_bytes);
         }
+        let step_payload_bytes =
+            loaded_byte_len.unwrap_or_else(|| step_header_byte_len(step, tail_mode, is_terminal_step));
+        cum_history_bytes = cum_history_bytes.saturating_add(step_payload_bytes);
         if let Some(sink) = run_links.event_step_seqs {
             sink.borrow_mut().resize(events.len(), step.step_seq);
         }
@@ -2805,8 +3377,13 @@ where
     // still hidden as uncommitted the history is cut short before it, so it is not shown.
     if !hid_uncommitted_step {
         for point in &reset_points[next_reset_point.min(reset_points.len())..] {
-            let reset_ts =
-                push_reset_point(&mut events, &mut next_event_id, point, wft_scheduled_id.take());
+            let reset_ts = push_reset_point(
+                &mut events,
+                &mut next_event_id,
+                point,
+                wft_scheduled_id.take(),
+                min_eid,
+            );
             if let Some(reset_ts) = reset_ts {
                 last_ts = reset_ts;
                 pending_wft_sched_ts = Some(reset_ts);
@@ -2858,6 +3435,7 @@ where
                 &mut wft_emitted_for_open_trigger,
                 &mut pending_wft_unrecorded,
                 &mut first_wft_not_before_ms,
+                min_eid,
             );
         }
         let mut tail_notes_idx = 0usize;
@@ -2880,6 +3458,7 @@ where
                         &scheduled_task_queue(&tq, sticky_queue),
                         wft_timeout_ms,
                         cum_history_bytes,
+                        min_eid,
                     );
                     pending_wft_sched_ts = Some(closed_ts);
                     sticky_queue = "";
@@ -2904,6 +3483,7 @@ where
                 &mut wft_emitted_for_open_trigger,
                 &mut pending_wft_unrecorded,
                 &mut first_wft_not_before_ms,
+                min_eid,
             );
         }
         if tail_notes_idx < tail_notes_slice.len() {
@@ -2918,6 +3498,7 @@ where
                     &scheduled_task_queue(&tq, sticky_queue),
                     wft_timeout_ms,
                     cum_history_bytes,
+                    min_eid,
                 );
                 pending_wft_sched_ts = Some(closed_ts);
                 sticky_queue = "";
@@ -2954,9 +3535,11 @@ where
                 return id;
             }
             let id = *next_event_id;
-            let mut sched_ev = wft_scheduled_event(id, sched_ts, &tail_tq, wft_timeout_ms);
-            set_wft_scheduled_attempt(&mut sched_ev, tail_attempt);
-            events.push(sched_ev);
+            if id > min_eid {
+                let mut sched_ev = wft_scheduled_event(id, sched_ts, &tail_tq, wft_timeout_ms);
+                set_wft_scheduled_attempt(&mut sched_ev, tail_attempt);
+                events.push(sched_ev);
+            }
             *next_event_id += 1;
             id
         };
@@ -2967,22 +3550,8 @@ where
                 let wft_start_id = next_event_id;
                 prev_started_wft_id = current_started_wft_id;
                 current_started_wft_id = wft_start_id;
-                let approx_bytes = cum_history_bytes.saturating_add((events.len() as i64) * 96);
-                events.push(wft_started_event(
-                    wft_start_id,
-                    start_ts,
-                    wft_sched_id,
-                    approx_bytes,
-                    run_links.leased_wft_worker,
-                ));
-            }
-            HistoryTailMode::ExternalRead => {
-                let wft_sched_id = scheduled_id(&mut events, &mut next_event_id);
-                if slot.workflow_task_leased {
-                    let wft_start_id = next_event_id;
-                    prev_started_wft_id = current_started_wft_id;
-                    current_started_wft_id = wft_start_id;
-                    let approx_bytes = cum_history_bytes.saturating_add((events.len() as i64) * 96);
+                if wft_start_id > min_eid {
+                    let approx_bytes = cum_history_bytes.saturating_add((wft_start_id - 1) * 96);
                     events.push(wft_started_event(
                         wft_start_id,
                         start_ts,
@@ -2990,6 +3559,25 @@ where
                         approx_bytes,
                         run_links.leased_wft_worker,
                     ));
+                }
+            }
+            HistoryTailMode::ExternalRead => {
+                let wft_sched_id = scheduled_id(&mut events, &mut next_event_id);
+                if slot.workflow_task_leased {
+                    let wft_start_id = next_event_id;
+                    prev_started_wft_id = current_started_wft_id;
+                    current_started_wft_id = wft_start_id;
+                    if wft_start_id > min_eid {
+                        let approx_bytes =
+                            cum_history_bytes.saturating_add((wft_start_id - 1) * 96);
+                        events.push(wft_started_event(
+                            wft_start_id,
+                            start_ts,
+                            wft_sched_id,
+                            approx_bytes,
+                            run_links.leased_wft_worker,
+                        ));
+                    }
                 }
             }
             HistoryTailMode::ReadOnlyQuery | HistoryTailMode::CloseEventOnly => {}
@@ -3019,6 +3607,7 @@ fn push_reset_point(
     next_event_id: &mut i64,
     point: &ResetPoint,
     pending_scheduled_id: Option<i64>,
+    min_eid: i64,
 ) -> Option<ProtoTimestamp> {
     let mut scheduled_id = pending_scheduled_id.unwrap_or(0);
     let mut started_id = 0i64;
@@ -3031,29 +3620,39 @@ fn push_reset_point(
             )
         });
     for recorded in &point.events[usize::from(already_scheduled)..] {
-        let mut ev = recorded.clone();
-        ev.event_id = *next_event_id;
+        let ev_id = *next_event_id;
         *next_event_id += 1;
-        match ev.attributes.as_mut() {
+        match recorded.attributes.as_ref() {
             Some(history_event::Attributes::WorkflowTaskScheduledEventAttributes(_)) => {
-                scheduled_id = ev.event_id;
+                scheduled_id = ev_id;
             }
-            Some(history_event::Attributes::WorkflowTaskStartedEventAttributes(a)) => {
-                a.scheduled_event_id = scheduled_id;
-                started_id = ev.event_id;
+            Some(history_event::Attributes::WorkflowTaskStartedEventAttributes(_)) => {
+                started_id = ev_id;
             }
-            Some(history_event::Attributes::WorkflowTaskFailedEventAttributes(a)) => {
-                a.scheduled_event_id = scheduled_id;
-                a.started_event_id = started_id;
-                reset_ts = ev.event_time;
-            }
-            Some(history_event::Attributes::WorkflowTaskTimedOutEventAttributes(a)) => {
-                a.scheduled_event_id = scheduled_id;
-                a.started_event_id = started_id;
+            Some(history_event::Attributes::WorkflowTaskFailedEventAttributes(_)) => {
+                reset_ts = recorded.event_time;
             }
             _ => {}
         }
-        events.push(ev);
+        if ev_id > min_eid {
+            let mut ev = recorded.clone();
+            ev.event_id = ev_id;
+            match ev.attributes.as_mut() {
+                Some(history_event::Attributes::WorkflowTaskStartedEventAttributes(a)) => {
+                    a.scheduled_event_id = scheduled_id;
+                }
+                Some(history_event::Attributes::WorkflowTaskFailedEventAttributes(a)) => {
+                    a.scheduled_event_id = scheduled_id;
+                    a.started_event_id = started_id;
+                }
+                Some(history_event::Attributes::WorkflowTaskTimedOutEventAttributes(a)) => {
+                    a.scheduled_event_id = scheduled_id;
+                    a.started_event_id = started_id;
+                }
+                _ => {}
+            }
+            events.push(ev);
+        }
     }
     reset_ts
 }
@@ -3323,6 +3922,7 @@ fn push_pause_transition_events<'a>(
     wft_emitted_for_open_trigger: &mut bool,
     pending_wft_unrecorded: &mut bool,
     first_wft_not_before_ms: &mut u64,
+    min_eid: i64,
 ) {
     let sched_ts = pending_wft_sched_ts.take().unwrap_or(*last_ts);
     let tr_ts = if tr.timestamp_ms > 0 {
@@ -3338,68 +3938,79 @@ fn push_pause_transition_events<'a>(
                 Some(id) => id,
                 None => {
                     let id = *next_event_id;
-                    events.push(wft_scheduled_event(
-                        id,
-                        sched_ts,
-                        &scheduled_task_queue(tq, sticky_queue),
-                        wft_timeout_ms,
-                    ));
+                    if id > min_eid {
+                        events.push(wft_scheduled_event(
+                            id,
+                            sched_ts,
+                            &scheduled_task_queue(tq, sticky_queue),
+                            wft_timeout_ms,
+                        ));
+                    }
                     *next_event_id += 1;
                     id
                 }
             };
             *last_wft_sched_id = sched_id;
-            events.push(make_history_event(
-                *next_event_id,
-                Some(tr_ts),
-                EVENT_TYPE_WORKFLOW_TASK_FAILED,
-                history_event::Attributes::WorkflowTaskFailedEventAttributes(
-                    WorkflowTaskFailedEventAttributes {
-                        scheduled_event_id: sched_id,
-                        started_event_id: 0,
-                        cause: WORKFLOW_TASK_FAILED_CAUSE_WORKFLOW_PAUSE_REQUESTED_BEFORE_TASK_STARTED,
-                        identity: tr.identity.clone(),
-                        ..Default::default()
-                    },
-                ),
-            ));
+            let fail_id = *next_event_id;
             *next_event_id += 1;
+            if fail_id > min_eid {
+                events.push(make_history_event(
+                    fail_id,
+                    Some(tr_ts),
+                    EVENT_TYPE_WORKFLOW_TASK_FAILED,
+                    history_event::Attributes::WorkflowTaskFailedEventAttributes(
+                        WorkflowTaskFailedEventAttributes {
+                            scheduled_event_id: sched_id,
+                            started_event_id: 0,
+                            cause: WORKFLOW_TASK_FAILED_CAUSE_WORKFLOW_PAUSE_REQUESTED_BEFORE_TASK_STARTED,
+                            identity: tr.identity.clone(),
+                            ..Default::default()
+                        },
+                    ),
+                ));
+            }
             *sticky_queue = "";
         }
-        let mut ev = make_history_event(
-            *next_event_id,
-            Some(tr_ts),
-            EVENT_TYPE_WORKFLOW_EXECUTION_PAUSED,
-            history_event::Attributes::WorkflowExecutionPausedEventAttributes(
-                WorkflowExecutionPausedEventAttributes {
-                    identity: tr.identity.clone(),
-                    reason: tr.reason.clone(),
-                    request_id: tr.request_id.clone(),
-                },
-            ),
-        );
-        ev.worker_may_ignore = true;
-        events.push(ev);
+        let pause_id = *next_event_id;
         *next_event_id += 1;
+        if pause_id > min_eid {
+            let mut ev = make_history_event(
+                pause_id,
+                Some(tr_ts),
+                EVENT_TYPE_WORKFLOW_EXECUTION_PAUSED,
+                history_event::Attributes::WorkflowExecutionPausedEventAttributes(
+                    WorkflowExecutionPausedEventAttributes {
+                        identity: tr.identity.clone(),
+                        reason: tr.reason.clone(),
+                        request_id: tr.request_id.clone(),
+                    },
+                ),
+            );
+            ev.worker_may_ignore = true;
+            events.push(ev);
+        }
         *in_paused_span = true;
         *has_open_wft_trigger = false;
         *pending_wft_unrecorded = false;
     } else {
-        let mut ev = make_history_event(
-            *next_event_id,
-            Some(tr_ts),
-            EVENT_TYPE_WORKFLOW_EXECUTION_UNPAUSED,
-            history_event::Attributes::WorkflowExecutionUnpausedEventAttributes(
-                WorkflowExecutionUnpausedEventAttributes {
-                    identity: tr.identity.clone(),
-                    reason: tr.reason.clone(),
-                    request_id: tr.request_id.clone(),
-                },
-            ),
-        );
-        ev.worker_may_ignore = true;
-        events.push(ev);
+        let unpause_id = *next_event_id;
         *next_event_id += 1;
+        if unpause_id > min_eid {
+            let mut ev = make_history_event(
+                unpause_id,
+                Some(tr_ts),
+                EVENT_TYPE_WORKFLOW_EXECUTION_UNPAUSED,
+                history_event::Attributes::WorkflowExecutionUnpausedEventAttributes(
+                    WorkflowExecutionUnpausedEventAttributes {
+                        identity: tr.identity.clone(),
+                        reason: tr.reason.clone(),
+                        request_id: tr.request_id.clone(),
+                    },
+                ),
+            );
+            ev.worker_may_ignore = true;
+            events.push(ev);
+        }
         *in_paused_span = false;
         *has_open_wft_trigger = true;
         *wft_emitted_for_open_trigger = false;
@@ -3423,6 +4034,7 @@ fn push_closed_wft_events(
     tq: &TaskQueue,
     wft_timeout_ms: u64,
     cum_history_bytes: i64,
+    min_eid: i64,
 ) -> (ProtoTimestamp, i64) {
     let sched_ts = if note.scheduled_at_ms > 0 {
         ProtoTimestamp::from_epoch_millis(note.scheduled_at_ms)
@@ -3443,7 +4055,9 @@ fn push_closed_wft_events(
         Some(id) => id,
         None => {
             let id = *next_event_id;
-            events.push(wft_scheduled_event(id, sched_ts, tq, wft_timeout_ms));
+            if id > min_eid {
+                events.push(wft_scheduled_event(id, sched_ts, tq, wft_timeout_ms));
+            }
             *next_event_id += 1;
             id
         }
@@ -3452,47 +4066,57 @@ fn push_closed_wft_events(
     let never_started = note.timeout_type == TIMEOUT_TYPE_SCHEDULE_TO_START;
     let start_id = if never_started { 0 } else { *next_event_id };
     if !never_started {
-        let approx_bytes = cum_history_bytes.saturating_add((events.len() as i64) * 96);
-        let worker = answering_worker(note);
-        events.push(wft_started_event(
-            start_id,
-            start_ts,
-            sched_id,
-            approx_bytes,
-            worker.as_ref(),
-        ));
+        if start_id > min_eid {
+            let approx_bytes = cum_history_bytes.saturating_add((start_id - 1) * 96);
+            let worker = answering_worker(note);
+            events.push(wft_started_event(
+                start_id,
+                start_ts,
+                sched_id,
+                approx_bytes,
+                worker.as_ref(),
+            ));
+        }
         *next_event_id += 1;
     }
 
-    let (event_type, attributes) = if note.timeout_type != 0 {
-        (
-            EVENT_TYPE_WORKFLOW_TASK_TIMED_OUT,
-            history_event::Attributes::WorkflowTaskTimedOutEventAttributes(
-                WorkflowTaskTimedOutEventAttributes {
-                    scheduled_event_id: sched_id,
-                    started_event_id: start_id,
-                    timeout_type: note.timeout_type,
-                },
-            ),
-        )
-    } else {
-        (
-            EVENT_TYPE_WORKFLOW_TASK_FAILED,
-            history_event::Attributes::WorkflowTaskFailedEventAttributes(
-                WorkflowTaskFailedEventAttributes {
-                    scheduled_event_id: sched_id,
-                    started_event_id: start_id,
-                    cause: note.cause,
-                    failure: note.failure.clone(),
-                    identity: note.identity.clone(),
-                    binary_checksum: note.binary_checksum.clone(),
-                    ..Default::default()
-                },
-            ),
-        )
-    };
-    events.push(make_history_event(*next_event_id, Some(closed_ts), event_type, attributes));
+    let closed_id = *next_event_id;
     *next_event_id += 1;
+    if closed_id > min_eid {
+        let (event_type, attributes) = if note.timeout_type != 0 {
+            (
+                EVENT_TYPE_WORKFLOW_TASK_TIMED_OUT,
+                history_event::Attributes::WorkflowTaskTimedOutEventAttributes(
+                    WorkflowTaskTimedOutEventAttributes {
+                        scheduled_event_id: sched_id,
+                        started_event_id: start_id,
+                        timeout_type: note.timeout_type,
+                    },
+                ),
+            )
+        } else {
+            (
+                EVENT_TYPE_WORKFLOW_TASK_FAILED,
+                history_event::Attributes::WorkflowTaskFailedEventAttributes(
+                    WorkflowTaskFailedEventAttributes {
+                        scheduled_event_id: sched_id,
+                        started_event_id: start_id,
+                        cause: note.cause,
+                        failure: note.failure.clone(),
+                        identity: note.identity.clone(),
+                        binary_checksum: note.binary_checksum.clone(),
+                        ..Default::default()
+                    },
+                ),
+            )
+        };
+        events.push(make_history_event(
+            closed_id,
+            Some(closed_ts),
+            event_type,
+            attributes,
+        ));
+    }
     (closed_ts, sched_id)
 }
 

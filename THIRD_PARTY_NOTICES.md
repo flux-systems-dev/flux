@@ -22,20 +22,32 @@ Flux (`fluxd`) incorporates or links against open-source software components and
 
 ---
 
-## 3. Cryptography & TLS (`ring`, `rustls`, `tokio-rustls`, `rustls-webpki`, `blake3`, `ed25519-dalek`, `subtle`)
+## 3. Cryptography & TLS (`ring`, `rustls`, `tokio-rustls`, `rustls-webpki`, `rustls-pki-types`, `blake3`)
 
 - **`ring`:** Copyright Brian Smith and contributors. Licensed under the ISC-style license, MIT, and OpenSSL / BoringSSL BSD-style licenses (includes cryptographic routines derived from BoringSSL, Copyright Google Inc. and the OpenSSL Project Authors).
-- **`rustls`, `tokio-rustls`, `rustls-webpki`, `rustls-pemfile`:** Licensed under Apache-2.0 OR ISC OR MIT.
+- **`rustls`, `tokio-rustls`, `rustls-webpki`, `rustls-pki-types`:** Licensed under Apache-2.0 OR ISC OR MIT.
 - **`blake3`:** Copyright Jack O'Connor and Samuel Neves. Licensed under CC0-1.0 OR Apache-2.0.
-- **`subtle` and `ed25519-dalek` ecosystem primitives:** Copyright Isis Agora Lovecruft, Henry de Valence, and contributors. Licensed under the BSD-3-Clause license.
 
 ---
 
-## 4. Async Runtime, HTTP & Storage (`tokio`, `axum`, `tower`, `hashbrown`, `xxhash-rust`, `matchit`, `rusqlite`)
+## 4. Async Runtime, HTTP, Allocator, Time & Storage (`tokio`, `axum`, `tower`, `mimalloc`, `jiff`, `hashbrown`, `xxhash-rust`, `matchit`, `rusqlite`)
 
 - **`tokio`, `tokio-stream`, `hyper`, `hyper-util`, `axum`, `tower`, `tower-http`, `bytes`:** Copyright Tokio Contributors. Licensed under the MIT License.
 - **`matchit`:** Copyright Ibraheem Ahmed. Licensed under MIT AND BSD-3-Clause.
-- **`hashbrown`, `serde`, `serde_json`, `clap`, `libc`, `io-uring`, `base64`, `getrandom`, `fs2`:** Licensed under Apache-2.0 OR MIT.
+- **`hashbrown`, `serde`, `serde_json`, `clap`, `libc`, `io-uring`, `base64`, `getrandom`, `fs2`, `flate2`:** Licensed under Apache-2.0 OR MIT.
 - **`xxhash-rust`:** Licensed under BSL-1.0 (Boost Software License 1.0).
 - **`hdrhistogram`:** Dual-licensed under MIT OR Apache-2.0.
+- **`jiff` & `jiff-tzdb`:** Copyright Andrew Gallant. Dual-licensed under Unlicense OR MIT (IANA Time Zone Database is dedicated to the Public Domain).
+- **`mimalloc` & `libmimalloc-sys`:** Rust wrapper licensed under MIT; Microsoft `mimalloc` allocator Copyright (c) Microsoft Corporation, licensed under the MIT License.
 - **`rusqlite` & Bundled SQLite:** `rusqlite` Rust bindings are licensed under the MIT License; the underlying SQLite C library is dedicated to the Public Domain.
+
+---
+
+## 5. Web Console (`ui/`) Frontend Dependencies
+
+- **React & ReactDOM (`react`, `react-dom`):** Copyright Meta Platforms, Inc. and affiliates. Licensed under the MIT License.
+- **Vite (`vite`, `@vitejs/plugin-react`):** Copyright Evan You and Vite contributors. Licensed under the MIT License.
+- **Tailwind CSS (`tailwindcss`, `tailwind-merge`, `clsx`, `class-variance-authority`):** Licensed under the MIT License / Apache-2.0.
+- **Radix UI (`@radix-ui/react-*`):** Copyright WorkOS. Licensed under the MIT License.
+- **TanStack Query (`@tanstack/react-query`):** Copyright Tanner Linsley. Licensed under the MIT License.
+- **Lucide (`lucide-react`):** Copyright Lucide Contributors. Licensed under the ISC License.

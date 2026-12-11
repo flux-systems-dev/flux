@@ -17,8 +17,8 @@ impl NamedService for TemporalOperatorServiceServer {
     const NAME: &'static str = "temporal.api.operatorservice.v1.OperatorService";
 }
 
-impl tonic::codegen::Service<HttpRequest<BoxBody>> for TemporalOperatorServiceServer {
-    type Response = HttpResponse<BoxBody>;
+impl tonic::codegen::Service<HttpRequest<TonicBody>> for TemporalOperatorServiceServer {
+    type Response = HttpResponse<TonicBody>;
     type Error = Infallible;
     type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
 
@@ -26,7 +26,7 @@ impl tonic::codegen::Service<HttpRequest<BoxBody>> for TemporalOperatorServiceSe
         self.0.poll_ready(cx)
     }
 
-    fn call(&mut self, req: HttpRequest<BoxBody>) -> Self::Future {
+    fn call(&mut self, req: HttpRequest<TonicBody>) -> Self::Future {
         self.0.call(req)
     }
 }
@@ -41,8 +41,8 @@ impl NamedService for GrpcHealthServiceServer {
     const NAME: &'static str = "grpc.health.v1.Health";
 }
 
-impl tonic::codegen::Service<HttpRequest<BoxBody>> for GrpcHealthServiceServer {
-    type Response = HttpResponse<BoxBody>;
+impl tonic::codegen::Service<HttpRequest<TonicBody>> for GrpcHealthServiceServer {
+    type Response = HttpResponse<TonicBody>;
     type Error = Infallible;
     type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
 
@@ -50,7 +50,7 @@ impl tonic::codegen::Service<HttpRequest<BoxBody>> for GrpcHealthServiceServer {
         self.0.poll_ready(cx)
     }
 
-    fn call(&mut self, req: HttpRequest<BoxBody>) -> Self::Future {
+    fn call(&mut self, req: HttpRequest<TonicBody>) -> Self::Future {
         self.0.call(req)
     }
 }

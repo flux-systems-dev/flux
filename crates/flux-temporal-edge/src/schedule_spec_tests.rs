@@ -4,23 +4,23 @@
 #![allow(deprecated)] // `exclude_calendar` is deprecated in the API and still accepted.
 
 use super::*;
-use chrono::TimeZone;
 
-fn utc(y: i32, mo: u32, d: u32, h: u32, mi: u32, s: u32) -> i64 {
-    Utc.with_ymd_and_hms(y, mo, d, h, mi, s)
+fn utc(y: i16, mo: i8, d: i8, h: i8, mi: i8, s: i8) -> i64 {
+    TimeZone::UTC
+        .to_timestamp(jiff::civil::date(y, mo, d).at(h, mi, s, 0))
         .unwrap()
-        .timestamp()
+        .as_second()
 }
 
 /// A wall-clock time that exists exactly once in `tz`.
-fn at(tz: Tz, y: i32, mo: u32, d: u32, h: u32, mi: u32, s: u32) -> i64 {
-    tz.with_ymd_and_hms(y, mo, d, h, mi, s)
-        .single()
+fn at(tz: &TimeZone, y: i16, mo: i8, d: i8, h: i8, mi: i8, s: i8) -> i64 {
+    tz.to_ambiguous_timestamp(jiff::civil::date(y, mo, d).at(h, mi, s, 0))
+        .unambiguous()
         .unwrap()
-        .timestamp()
+        .as_second()
 }
 
-fn calendar(cal: CalendarSpec, tz: Tz) -> CompiledCalendar {
+fn calendar(cal: CalendarSpec, tz: TimeZone) -> CompiledCalendar {
     let structured = parse_calendar_to_structured(&cal).unwrap();
     validate_structured_calendar(&structured).unwrap();
     CompiledCalendar::new(&structured, tz)
@@ -68,14 +68,14 @@ fn nominal_sequence(spec: &ScheduleSpec, start_ms: i64, count: usize) -> Vec<i64
 
 #[test]
 fn calendar_matches_only_when_every_field_matches() {
-    let pacific: Tz = "US/Pacific".parse().unwrap();
+    let pacific = TimeZone::get("US/Pacific").unwrap();
 
     // The default calendar is midnight, once a day.
-    let cc = calendar(CalendarSpec::default(), Tz::UTC);
+    let cc = calendar(CalendarSpec::default(), TimeZone::UTC);
     assert!(cc.matches(utc(2022, 3, 17, 0, 0, 0)));
     assert!(!cc.matches(utc(2022, 3, 18, 5, 15, 0)));
-    assert!(!cc.matches(at(pacific, 2022, 3, 17, 0, 0, 0)));
-    assert!(cc.matches(at(pacific, 2022, 3, 17, 17, 0, 0)));
+    assert!(!cc.matches(at(&pacific, 2022, 3, 17, 0, 0, 0)));
+    assert!(cc.matches(at(&pacific, 2022, 3, 17, 17, 0, 0)));
 
     let cc = calendar(
         CalendarSpec {
@@ -86,12 +86,12 @@ fn calendar_matches_only_when_every_field_matches() {
             day_of_month: "2/2".into(),
             ..Default::default()
         },
-        pacific,
+        pacific.clone(),
     );
-    assert!(!cc.matches(at(pacific, 2022, 3, 9, 5, 55, 55)));
-    assert!(cc.matches(at(pacific, 2022, 3, 10, 5, 55, 55)));
-    assert!(!cc.matches(at(pacific, 2022, 3, 14, 5, 55, 55)));
-    assert!(cc.matches(at(pacific, 2022, 3, 16, 5, 55, 55)));
+    assert!(!cc.matches(at(&pacific, 2022, 3, 9, 5, 55, 55)));
+    assert!(cc.matches(at(&pacific, 2022, 3, 10, 5, 55, 55)));
+    assert!(!cc.matches(at(&pacific, 2022, 3, 14, 5, 55, 55)));
+    assert!(cc.matches(at(&pacific, 2022, 3, 16, 5, 55, 55)));
     // The offset changes between 10 and 16 March.
     assert!(cc.matches(utc(2022, 3, 10, 13, 55, 55)));
     assert!(!cc.matches(utc(2022, 3, 16, 13, 55, 55)));
@@ -109,7 +109,7 @@ fn sunday_may_be_written_as_zero_or_seven() {
                 day_of_week: text.into(),
                 ..Default::default()
             },
-            Tz::UTC,
+            TimeZone::UTC,
         )
     };
     for text in [
@@ -249,7 +249,7 @@ fn durations_parse_as_in_go_with_a_day_unit() {
 
 #[test]
 fn next_walks_seconds_minutes_hours_and_days() {
-    let pacific: Tz = "US/Pacific".parse().unwrap();
+    let pacific = TimeZone::get("US/Pacific").unwrap();
     let cc = calendar(
         CalendarSpec {
             second: "55".into(),
@@ -259,29 +259,29 @@ fn next_walks_seconds_minutes_hours_and_days() {
             day_of_month: "2/2".into(),
             ..Default::default()
         },
-        pacific,
+        pacific.clone(),
     );
-    let first = at(pacific, 2022, 3, 2, 5, 55, 55);
-    assert_eq!(cc.next(at(pacific, 2022, 3, 2, 5, 55, 33)), Some(first));
-    assert_eq!(cc.next(at(pacific, 2022, 3, 2, 5, 33, 33)), Some(first));
-    assert_eq!(cc.next(at(pacific, 2022, 3, 2, 3, 33, 33)), Some(first));
-    assert_eq!(cc.next(at(pacific, 2022, 3, 1, 1, 11, 11)), Some(first));
+    let first = at(&pacific, 2022, 3, 2, 5, 55, 55);
+    assert_eq!(cc.next(at(&pacific, 2022, 3, 2, 5, 55, 33)), Some(first));
+    assert_eq!(cc.next(at(&pacific, 2022, 3, 2, 5, 33, 33)), Some(first));
+    assert_eq!(cc.next(at(&pacific, 2022, 3, 2, 3, 33, 33)), Some(first));
+    assert_eq!(cc.next(at(&pacific, 2022, 3, 1, 1, 11, 11)), Some(first));
     // From an exact match the result is the following one.
-    let second = at(pacific, 2022, 3, 10, 5, 55, 55);
+    let second = at(&pacific, 2022, 3, 10, 5, 55, 55);
     assert_eq!(cc.next(first), Some(second));
-    assert_eq!(cc.next(second), Some(at(pacific, 2022, 3, 16, 5, 55, 55)));
+    assert_eq!(cc.next(second), Some(at(&pacific, 2022, 3, 16, 5, 55, 55)));
 }
 
 #[test]
 fn a_skipped_wall_clock_time_resolves_one_hour_earlier_as_in_go() {
-    let pacific: Tz = "US/Pacific".parse().unwrap();
+    let pacific = TimeZone::get("US/Pacific").unwrap();
     assert_eq!(
-        go_date(pacific, 2022, 3, 13, 2, 33, 33),
-        go_date(pacific, 2022, 3, 13, 1, 33, 33)
+        go_date(&pacific, 2022, 3, 13, 2, 33, 33),
+        go_date(&pacific, 2022, 3, 13, 1, 33, 33)
     );
     assert_eq!(
-        go_date(pacific, 2022, 3, 13, 1, 33, 33),
-        at(pacific, 2022, 3, 13, 1, 33, 33)
+        go_date(&pacific, 2022, 3, 13, 1, 33, 33),
+        at(&pacific, 2022, 3, 13, 1, 33, 33)
     );
 }
 
@@ -302,45 +302,45 @@ fn check_cron_sequence(cron: &str, start: i64, expected: &[i64]) {
 
 #[test]
 fn daylight_saving_skips_a_missing_time_and_repeats_a_doubled_one() {
-    let pacific: Tz = "US/Pacific".parse().unwrap();
+    let pacific = TimeZone::get("US/Pacific").unwrap();
 
     // Spring forward: 13 March 2022 has no 02:33:33.
     check_cron_sequence(
         "CRON_TZ=US/Pacific 33 33 2 * * * *",
-        at(pacific, 2022, 3, 11, 20, 0, 0),
+        at(&pacific, 2022, 3, 11, 20, 0, 0),
         &[
-            at(pacific, 2022, 3, 12, 2, 33, 33),
-            at(pacific, 2022, 3, 14, 2, 33, 33),
+            at(&pacific, 2022, 3, 12, 2, 33, 33),
+            at(&pacific, 2022, 3, 14, 2, 33, 33),
         ],
     );
 
     // Fall back: 7 November 2021 has 01:33:33 and 01:44:33 twice.
     let first_133 = pacific
-        .with_ymd_and_hms(2021, 11, 7, 1, 33, 33)
-        .earliest()
+        .to_ambiguous_timestamp(jiff::civil::date(2021, 11, 7).at(1, 33, 33, 0))
+        .earlier()
         .unwrap()
-        .timestamp();
+        .as_second();
     let first_144 = pacific
-        .with_ymd_and_hms(2021, 11, 7, 1, 44, 33)
-        .earliest()
+        .to_ambiguous_timestamp(jiff::civil::date(2021, 11, 7).at(1, 44, 33, 0))
+        .earlier()
         .unwrap()
-        .timestamp();
+        .as_second();
     check_cron_sequence(
         "CRON_TZ=US/Pacific 33 33,44 1 * * * *",
-        at(pacific, 2021, 11, 7, 0, 15, 15),
+        at(&pacific, 2021, 11, 7, 0, 15, 15),
         &[
             first_133,
             first_144,
             first_133 + 3_600,
             first_144 + 3_600,
-            at(pacific, 2021, 11, 8, 1, 33, 33),
+            at(&pacific, 2021, 11, 8, 1, 33, 33),
         ],
     );
 }
 
 #[test]
 fn starting_in_a_repeated_hour_does_not_leak_into_the_result() {
-    let london: Tz = "Europe/London".parse().unwrap();
+    let london = TimeZone::get("Europe/London").unwrap();
     let cc = calendar(
         CalendarSpec {
             second: "0".into(),
@@ -351,15 +351,15 @@ fn starting_in_a_repeated_hour_does_not_leak_into_the_result() {
             day_of_week: "Sun".into(),
             ..Default::default()
         },
-        london,
+        london.clone(),
     );
-    let want = Some(at(london, 2005, 1, 2, 0, 1, 0));
-    assert_eq!(cc.next(at(london, 2004, 1, 1, 0, 0, 5)), want);
+    let want = Some(at(&london, 2005, 1, 2, 0, 1, 0));
+    assert_eq!(cc.next(at(&london, 2004, 1, 1, 0, 0, 5)), want);
     let in_repeated_hour = london
-        .with_ymd_and_hms(2004, 10, 31, 1, 7, 3)
-        .earliest()
+        .to_ambiguous_timestamp(jiff::civil::date(2004, 10, 31).at(1, 7, 3, 0))
+        .earlier()
         .unwrap()
-        .timestamp();
+        .as_second();
     assert_eq!(cc.next(in_repeated_hour), want);
 }
 

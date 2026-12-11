@@ -3,7 +3,9 @@
 
 #![allow(clippy::result_large_err)]
 
-use chrono::{DateTime, NaiveDateTime};
+use jiff::fmt::strtime;
+use jiff::tz::TimeZone;
+use jiff::Timestamp;
 use flux_proto::temporal::api::enums::v1::WorkerStatus;
 use flux_proto::temporal::api::worker::v1 as worker_v1;
 use prost_types::Timestamp as ProtoTimestamp;
@@ -787,17 +789,14 @@ fn tokenize_worker_sql(input: &str) -> Result<Vec<WTok>, Status> {
 
 fn parse_worker_timestamp_nanos(raw: &str) -> Result<i128, Status> {
     let s = raw.trim();
-    if let Ok(dt) = DateTime::parse_from_rfc3339(s) {
-        let secs = dt.timestamp() as i128;
-        let nanos = dt.timestamp_subsec_nanos() as i128;
-        return Ok(secs * 1_000_000_000 + nanos);
+    if let Ok(ts) = s.parse::<Timestamp>() {
+        return Ok(ts.as_nanosecond());
     }
     for fmt in ["%Y-%m-%d %H:%M:%S%.f", "%Y-%m-%dT%H:%M:%S%.f"] {
-        if let Ok(ndt) = NaiveDateTime::parse_from_str(s, fmt) {
-            let dt = ndt.and_utc();
-            let secs = dt.timestamp() as i128;
-            let nanos = dt.timestamp_subsec_nanos() as i128;
-            return Ok(secs * 1_000_000_000 + nanos);
+        if let Ok(dt) = strtime::parse(fmt, s).and_then(|tm| tm.to_datetime()) {
+            if let Ok(ts) = TimeZone::UTC.to_timestamp(dt) {
+                return Ok(ts.as_nanosecond());
+            }
         }
     }
     if let Ok(v) = s.parse::<i128>() {

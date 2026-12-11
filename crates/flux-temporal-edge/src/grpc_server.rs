@@ -44,7 +44,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::convert::Infallible;
 use std::fs::{File, OpenOptions};
 use std::future::Future;
-use std::io::{Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
@@ -52,7 +52,7 @@ use std::sync::{Arc, RwLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{oneshot, Notify};
-use tonic::body::BoxBody;
+use tonic::body::Body as TonicBody;
 use tonic::client::Grpc;
 use tonic::codegen::http::{Request as HttpRequest, Response as HttpResponse};
 use tonic::server::{Grpc as ServerGrpc, NamedService, UnaryService};
@@ -63,10 +63,12 @@ use xxhash_rust::xxh3::{xxh3_128, xxh3_64};
 /// Default workflow-task lease duration in milliseconds (matches Temporal standard 10s WFT timeout).
 pub const DEFAULT_WFT_LEASE_MS: u64 = 10_000;
 const MAX_META_IDENT_BYTES: usize = 4096;
+#[allow(dead_code)]
 const MAX_META_REPL_CHUNK_BYTES: usize = 256 * 1024;
 /// Maximum `.flux.meta` bytes streamed per `CatchUpRequest` / compaction kick-off window (8 MiB),
 /// matching `ShardCore::MAX_CATCHUP_CAS_BYTES_PER_BATCH` so large journals stream smoothly across
 /// pipelined windows without blocking pinned shard threads or saturating `ctrl_q`.
+#[allow(dead_code)]
 const MAX_META_CATCHUP_BYTES_PER_BATCH: usize = 8 * 1024 * 1024;
 /// Journal frames kept in memory for rewriting while the journal file cannot be written.
 const MAX_META_UNWRITTEN_BYTES: usize = 64 * 1024 * 1024;
@@ -739,6 +741,7 @@ pub struct RecentWorkflowSummary {
     pub task_queue: String,
     pub status: String,
     pub step_count: u32,
+    pub billable_steps: u32,
     pub last_active_ms: u64,
 }
 
@@ -1078,6 +1081,10 @@ enum ShardRpcCommand {
         json_bytes: Vec<u8>,
         reply: oneshot::Sender<Result<(), Status>>,
     },
+    ReplicateScheduleDelta {
+        delta: crate::schedules::ScheduleDelta,
+        reply: oneshot::Sender<Result<(), Status>>,
+    },
     GetReplicatedSchedulesSnapshot {
         reply: oneshot::Sender<Option<(u64, Vec<u8>)>>,
     },
@@ -1170,6 +1177,7 @@ pub(crate) const ABORTED_BY_CLOSING_WORKFLOW_MSG: &str =
     "workflow update was aborted by closing workflow";
 
 const MAX_RETAINED_UPDATES_PER_EXEC: usize = 256;
+const MAX_RETAINED_CLOSED_UPDATE_EXECS: usize = 256;
 
 struct UpdateTrackerEntry {
     upd_seq: u32,
@@ -1194,6 +1202,7 @@ struct ShardUpdateState {
     next_seq_by_exec: HashMap<(u128, u32), u32>,
     entries: HashMap<(u128, u32, String), UpdateTrackerEntry>,
     order_by_exec: HashMap<(u128, u32), Vec<String>>,
+    closed_exec_lru: VecDeque<(u128, u32)>,
     last_child_reconcile_ms: u64,
 }
 
@@ -1742,10 +1751,57 @@ impl ShardUpdateState {
                     for tx in e.poll_completed_waiters.drain(..) {
                         let _ = tx.send(Err(Status::not_found(unaccepted_reason)));
                     }
+                } else {
+                    // Drop heavy UpdateRequest payloads for already-completed updates once the run closes.
+                    e.request = UpdateRequest::default();
                 }
             }
         }
         self.evict_excess_completed(key.root_exec_id, key.branch_id);
+        self.record_closed_exec_and_evict_lru(key.root_exec_id, key.branch_id);
+    }
+
+    fn record_closed_exec_and_evict_lru(&mut self, root_id: u128, branch_id: u32) {
+        let exec_key = (root_id, branch_id);
+        if !self.order_by_exec.contains_key(&exec_key) {
+            return;
+        }
+        if let Some(pos) = self.closed_exec_lru.iter().position(|&k| k == exec_key) {
+            self.closed_exec_lru.remove(pos);
+        }
+        self.closed_exec_lru.push_back(exec_key);
+        while self.closed_exec_lru.len() > MAX_RETAINED_CLOSED_UPDATE_EXECS {
+            let Some((old_root, old_bid)) = self.closed_exec_lru.pop_front() else {
+                break;
+            };
+            self.evict_exec_entries_if_idle(old_root, old_bid);
+        }
+    }
+
+    fn evict_exec_entries_if_idle(&mut self, root_id: u128, branch_id: u32) {
+        let Some(order) = self.order_by_exec.get(&(root_id, branch_id)) else {
+            self.next_seq_by_exec.remove(&(root_id, branch_id));
+            return;
+        };
+        let has_active_waiters = order.iter().any(|uid| {
+            self.entries
+                .get(&(root_id, branch_id, uid.clone()))
+                .is_some_and(|e| {
+                    !e.accepted_waiters.is_empty()
+                        || !e.completed_waiters.is_empty()
+                        || !e.poll_accepted_waiters.is_empty()
+                        || !e.poll_completed_waiters.is_empty()
+                })
+        });
+        if has_active_waiters {
+            return;
+        }
+        if let Some(uids) = self.order_by_exec.remove(&(root_id, branch_id)) {
+            for uid in uids {
+                self.entries.remove(&(root_id, branch_id, uid));
+            }
+        }
+        self.next_seq_by_exec.remove(&(root_id, branch_id));
     }
 
     fn carry_admitted_updates_on_continue_as_new(
@@ -2088,6 +2144,7 @@ impl PendingQueryTasks {
         self.encoded_bytes = self.encoded_bytes.saturating_sub(freed);
     }
 
+    #[allow(dead_code)]
     fn clear(&mut self) {
         self.tasks.clear();
         self.encoded_bytes = 0;
@@ -2132,10 +2189,14 @@ struct ShardQueryState {
     standalone_roots: HashSet<u128>,
     delayed_act_roots: HashSet<u128>,
     schedule_engine: Option<crate::schedules::ScheduleEngine>,
+    #[allow(dead_code)]
     queued_repl_frames: Arc<AtomicUsize>,
     leader_quorum_ok: Arc<AtomicBool>,
     last_quorum_contact_ms: u64,
+    #[allow(dead_code)]
     last_election_attempt_ms: u64,
+    last_prune_active_roots: usize,
+    prune_calls_since_scan: u32,
 }
 
 impl Default for ShardQueryState {
@@ -2163,6 +2224,8 @@ impl Default for ShardQueryState {
             leader_quorum_ok: Arc::new(AtomicBool::new(true)),
             last_quorum_contact_ms: 0,
             last_election_attempt_ms: 0,
+            last_prune_active_roots: 0,
+            prune_calls_since_scan: 0,
         }
     }
 }
@@ -2226,6 +2289,20 @@ impl ArchivedHistoryRef {
         }
     }
 
+    fn from_inline_compressed_packed(raw: &[u8]) -> Self {
+        let (t_slice, comp_body) = unpack_archived_inline_tickets_and_body(raw);
+        let mut tickets = Vec::with_capacity(t_slice.len() / 40);
+        for chunk in t_slice.as_chunks::<40>().0 {
+            if let Some(t) = decode_cas_ticket_raw_40(chunk) {
+                tickets.push(t);
+            }
+        }
+        Self::InlineCompressed {
+            tickets: tickets.into_boxed_slice(),
+            compressed_body: comp_body.to_vec().into_boxed_slice(),
+        }
+    }
+
     fn decompress_body(comp: &[u8]) -> Vec<u8> {
         use std::io::Read;
         let mut dec = flate2::read::DeflateDecoder::new(comp);
@@ -2234,6 +2311,17 @@ impl ArchivedHistoryRef {
         out
     }
 
+    fn to_packed_compressed(&self) -> Vec<u8> {
+        match self {
+            Self::Cas(t) => t.to_bytes().to_vec(),
+            Self::InlineCompressed {
+                tickets,
+                compressed_body,
+            } => pack_archived_inline_with_tickets(tickets, compressed_body),
+        }
+    }
+
+    #[allow(dead_code)]
     fn to_packed_raw(&self) -> Vec<u8> {
         match self {
             Self::Cas(t) => t.to_bytes().to_vec(),
@@ -2340,6 +2428,10 @@ struct WorkflowMeta {
     activity_attempts: crate::activity_parity::ActivityAttemptMap,
     reset: reset_workflow::ResetState,
     pause_states: HashMap<u32, crate::history_synth::BranchPauseState>,
+    /// Last `WorkflowTaskStarted` event ID dispatched per branch, used as a self-verifying
+    /// watermark hint for single-pass incremental sticky history synthesis.
+    last_wft_started_event_id: HashMap<u32, i64>,
+    stripped_on_close: bool,
 }
 
 impl WorkflowMeta {
@@ -2441,7 +2533,61 @@ impl WorkflowMeta {
             activity_attempts: HashMap::new(),
             reset: reset_workflow::ResetState::default(),
             pause_states: HashMap::new(),
+            last_wft_started_event_id: HashMap::new(),
+            stripped_on_close: false,
         }
+    }
+
+    /// Release all transient per-activity/WFT/signal/heartbeat maps once the workflow root has
+    /// no remaining live branches and its closed history has been archived to CAS / `MetaJournal`.
+    fn strip_for_closed_branch(&mut self) {
+        self.activity_inputs.clear();
+        self.activity_inputs.shrink_to_fit();
+        self.activity_names.clear();
+        self.activity_names.shrink_to_fit();
+        self.activity_task_queues.clear();
+        self.activity_task_queues.shrink_to_fit();
+        self.activity_custom_ids.clear();
+        self.activity_custom_ids.shrink_to_fit();
+        self.activity_str_to_num.clear();
+        self.activity_str_to_num.shrink_to_fit();
+        self.activity_policies.clear();
+        self.activity_policies.shrink_to_fit();
+        self.activity_timeouts.clear();
+        self.activity_timeouts.shrink_to_fit();
+        self.activity_headers.clear();
+        self.activity_headers.shrink_to_fit();
+        self.activity_priorities.clear();
+        self.activity_priorities.shrink_to_fit();
+        self.activity_orig_options.clear();
+        self.activity_orig_options.shrink_to_fit();
+        self.activity_heartbeat_details.clear();
+        self.activity_heartbeat_details.shrink_to_fit();
+        self.activity_last_failures.clear();
+        self.activity_last_failures.shrink_to_fit();
+        self.activity_attempts.clear();
+        self.activity_attempts.shrink_to_fit();
+        self.wft_started_overrides.clear();
+        self.wft_started_overrides.shrink_to_fit();
+        self.wft_sdk_metadata.clear();
+        self.wft_sdk_metadata.shrink_to_fit();
+        self.wft_turn_notes.clear();
+        self.wft_turn_notes.shrink_to_fit();
+        self.sticky_after_turn.clear();
+        self.sticky_after_turn.shrink_to_fit();
+        self.sticky_before_step.clear();
+        self.sticky_before_step.shrink_to_fit();
+        self.step_cmd_meta.clear();
+        self.step_cmd_meta.shrink_to_fit();
+        self.signal_names.clear();
+        self.signal_names.shrink_to_fit();
+        self.signal_headers.clear();
+        self.signal_headers.shrink_to_fit();
+        self.signal_identities.clear();
+        self.signal_identities.shrink_to_fit();
+        self.last_wft_started_event_id.clear();
+        self.last_wft_started_event_id.shrink_to_fit();
+        self.stripped_on_close = true;
     }
 
     /// Attempt of a workflow task started at step position `at_seq`: one more than the tasks
@@ -2656,6 +2802,150 @@ impl WorkflowMeta {
 
 const META_JOURNAL_MAGIC: u32 = 0x464D_4554; // "FMET"
 pub(crate) const META_TAG_COMPACTION_EPOCH: u8 = 62;
+pub(crate) const META_TAG_SCHEDULE_UPSERT: u8 = 64;
+pub(crate) const META_TAG_SCHEDULE_DELETE: u8 = 65;
+
+#[derive(Default)]
+struct MetaScheduleState {
+    items: HashMap<(String, String), (u64, Vec<u8>)>,
+    version: u64,
+    legacy_snapshot: Option<(u64, Vec<u8>)>,
+    pending_follower_deltas: Vec<crate::schedules::ScheduleDelta>,
+    full_sync_for_follower: bool,
+}
+
+impl MetaScheduleState {
+    #[allow(dead_code)]
+    fn clear(&mut self) {
+        self.items.clear();
+        self.version = 0;
+        self.legacy_snapshot = None;
+        self.pending_follower_deltas.clear();
+        self.full_sync_for_follower = false;
+    }
+
+    fn parse_item_key(item_json: &[u8]) -> Option<(String, String)> {
+        #[derive(serde::Deserialize)]
+        struct ScheduleKeyOnly {
+            #[serde(default)]
+            namespace: String,
+            #[serde(default)]
+            schedule_id: String,
+        }
+        let parsed: ScheduleKeyOnly = serde_json::from_slice(item_json).ok()?;
+        if parsed.schedule_id.is_empty() {
+            return None;
+        }
+        let ns = if parsed.namespace.trim().is_empty() {
+            "default".to_string()
+        } else {
+            parsed.namespace
+        };
+        Some((ns, parsed.schedule_id))
+    }
+
+    fn apply_legacy_snapshot(&mut self, version: u64, json_bytes: &[u8], record_follower: bool) -> bool {
+        if version < self.version && (self.legacy_snapshot.is_some() || !self.items.is_empty()) {
+            return false;
+        }
+        self.version = self.version.max(version);
+        self.legacy_snapshot = Some((version, json_bytes.to_vec()));
+        if let Ok(parsed_items) = serde_json::from_slice::<Vec<crate::schedules::ScheduleItem>>(json_bytes) {
+            self.items.clear();
+            for item in parsed_items {
+                if let Ok(item_json) = serde_json::to_vec(&item) {
+                    let ns = if item.namespace.trim().is_empty() {
+                        "default".to_string()
+                    } else {
+                        item.namespace
+                    };
+                    self.items.insert((ns, item.schedule_id), (version, item_json));
+                }
+            }
+        }
+        if record_follower {
+            self.pending_follower_deltas.clear();
+            self.full_sync_for_follower = true;
+        }
+        true
+    }
+
+    fn apply_upsert(&mut self, version: u64, item_json: &[u8], record_follower: bool) -> bool {
+        let Some(key) = Self::parse_item_key(item_json) else {
+            return false;
+        };
+        self.version = self.version.max(version);
+        let should_update = self
+            .items
+            .get(&key)
+            .is_none_or(|(existing_ver, _)| version >= *existing_ver);
+        if should_update {
+            self.items.insert(key, (version, item_json.to_vec()));
+            self.legacy_snapshot = None;
+        }
+        if record_follower {
+            self.pending_follower_deltas.push(crate::schedules::ScheduleDelta::Upsert {
+                version,
+                item_json: item_json.to_vec(),
+            });
+        }
+        true
+    }
+
+    fn apply_delete(
+        &mut self,
+        version: u64,
+        namespace: String,
+        schedule_id: String,
+        record_follower: bool,
+    ) -> bool {
+        self.version = self.version.max(version);
+        let ns = if namespace.trim().is_empty() {
+            "default".to_string()
+        } else {
+            namespace
+        };
+        let key = (ns.clone(), schedule_id.clone());
+        let should_remove = self
+            .items
+            .get(&key)
+            .is_none_or(|(existing_ver, _)| version >= *existing_ver);
+        if should_remove {
+            self.items.remove(&key);
+            self.legacy_snapshot = None;
+        }
+        if record_follower {
+            self.pending_follower_deltas.push(crate::schedules::ScheduleDelta::Delete {
+                version,
+                namespace: ns,
+                schedule_id,
+            });
+        }
+        true
+    }
+
+    fn snapshot_json(&self) -> Option<(u64, Vec<u8>)> {
+        if let Some((ver, ref bytes)) = self.legacy_snapshot {
+            return Some((ver, bytes.clone()));
+        }
+        if self.version == 0 && self.items.is_empty() {
+            return None;
+        }
+        let mut entries: Vec<(&(String, String), &(u64, Vec<u8>))> = self.items.iter().collect();
+        entries.sort_by(|a, b| a.0.cmp(b.0));
+        let total_len: usize = 2 + entries.iter().map(|(_, (_, b))| b.len() + 1).sum::<usize>();
+        let mut out = Vec::with_capacity(total_len);
+        out.push(b'[');
+        for (i, (_, (_, raw))) in entries.iter().enumerate() {
+            if i > 0 {
+                out.push(b',');
+            }
+            out.extend_from_slice(raw);
+        }
+        out.push(b']');
+        Some((self.version, out))
+    }
+}
 const ACTIVITY_CMD_FLAGS_MASK: u8 = crate::history_synth::ACTIVITY_CMD_HEADER_PRESENT
     | crate::history_synth::ACTIVITY_CMD_USE_WORKFLOW_BUILD_ID;
 
@@ -2673,6 +2963,7 @@ fn meta_compact_threshold_bytes() -> u64 {
     })
 }
 
+#[allow(dead_code)]
 struct MetaResyncStaging {
     resync_path: Option<PathBuf>,
     file: Option<File>,
@@ -2684,7 +2975,7 @@ struct MetaResyncStaging {
     latest_root_by_wf: HashMap<(String, String), (u128, u32)>,
     run_id_to_root: HashMap<String, (u128, u32)>,
     deleted_wf_seq: HashMap<(String, String), u32>,
-    schedules_snapshot: Option<(u64, Vec<u8>)>,
+    schedules: MetaScheduleState,
 }
 
 struct MetaJournal {
@@ -2698,15 +2989,18 @@ struct MetaJournal {
     custom_compact_threshold_bytes: Option<u64>,
     has_unverified_boot_tail: bool,
     frame_offsets: Vec<u64>,
+    track_pending_repl: bool,
     pending_repl_offset: u64,
     pending_repl_bytes: Vec<u8>,
+    #[allow(dead_code)]
     lag_detected_since_ms: u64,
+    #[allow(dead_code)]
     last_catchup_req_ms: u64,
     last_catchup_req_off: u64,
     last_meta_catchup_served: [(u64, u64, u64); 4],
     last_known_leader_meta_len: u64,
     deleted_wf_seq: HashMap<(String, String), u32>,
-    schedules_snapshot: Option<(u64, Vec<u8>)>,
+    schedules: MetaScheduleState,
     schedules_dirty_for_follower: bool,
     unsynced_writes: bool,
     write_failed: bool,
@@ -2728,27 +3022,37 @@ impl MetaJournal {
         schedules_snapshot: &mut Option<(u64, Vec<u8>)>,
         schedules_updated: &mut bool,
     ) -> usize {
-        Self::apply_frames_slice_with_delta(
+        let mut sched_state = MetaScheduleState::default();
+        if let Some((ver, ref bytes)) = *schedules_snapshot {
+            sched_state.apply_legacy_snapshot(ver, bytes, false);
+        }
+        let consumed = Self::apply_frames_slice_with_delta(
             raw,
             meta_map,
             latest_root_by_wf,
             run_id_to_root,
             deleted_wf_seq,
-            schedules_snapshot,
+            &mut sched_state,
+            false,
             schedules_updated,
             None,
             None,
-        )
+        );
+        if *schedules_updated {
+            *schedules_snapshot = sched_state.snapshot_json();
+        }
+        consumed
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(dead_code, clippy::too_many_arguments)]
     fn apply_frames_slice_with_delta(
         raw: &[u8],
         meta_map: &mut HashMap<u128, WorkflowMeta>,
         latest_root_by_wf: &mut HashMap<(String, String), (u128, u32)>,
         run_id_to_root: &mut HashMap<String, (u128, u32)>,
         deleted_wf_seq: &mut HashMap<(String, String), u32>,
-        schedules_snapshot: &mut Option<(u64, Vec<u8>)>,
+        schedules: &mut MetaScheduleState,
+        record_follower_schedule_deltas: bool,
         schedules_updated: &mut bool,
         mut sync_roots_out: Option<&mut Vec<u128>>,
         mut meta_epoch_out: Option<&mut u64>,
@@ -2765,7 +3069,37 @@ impl MetaJournal {
             if xxh3_64(body) != expected_sum || body.is_empty() {
                 break;
             }
-            match body[0] {
+            Self::apply_single_frame_body(
+                body,
+                meta_map,
+                latest_root_by_wf,
+                run_id_to_root,
+                deleted_wf_seq,
+                schedules,
+                record_follower_schedule_deltas,
+                schedules_updated,
+                sync_roots_out.as_deref_mut(),
+                meta_epoch_out.as_deref_mut(),
+            );
+            pos += 16 + len;
+        }
+        pos
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_single_frame_body(
+        body: &[u8],
+        meta_map: &mut HashMap<u128, WorkflowMeta>,
+        latest_root_by_wf: &mut HashMap<(String, String), (u128, u32)>,
+        run_id_to_root: &mut HashMap<String, (u128, u32)>,
+        deleted_wf_seq: &mut HashMap<(String, String), u32>,
+        schedules: &mut MetaScheduleState,
+        record_follower_schedule_deltas: bool,
+        schedules_updated: &mut bool,
+        mut sync_roots_out: Option<&mut Vec<u128>>,
+        mut meta_epoch_out: Option<&mut u64>,
+    ) {
+        match body[0] {
                 1 if body.len() >= 25 => {
                     let root_id = u128::from_le_bytes(body[1..17].try_into().unwrap());
                     let ns_len = u16::from_le_bytes(body[17..19].try_into().unwrap()) as usize;
@@ -3462,6 +3796,20 @@ impl MetaJournal {
                                         }
                                     }
                                 }
+                                3 => {
+                                    m.archived_history_blobs.insert(
+                                        branch_id,
+                                        ArchivedHistoryRef::from_inline_compressed_packed(
+                                            &body[26..26 + data_len],
+                                        ),
+                                    );
+                                    m.activity_inputs.retain(|&(bid, _), _| bid != branch_id);
+                                    if let Some(out) = sync_roots_out.as_deref_mut() {
+                                        if !out.contains(&root_id) {
+                                            out.push(root_id);
+                                        }
+                                    }
+                                }
                                 _ => {}
                             }
                         }
@@ -3480,9 +3828,12 @@ impl MetaJournal {
                     let version = u64::from_le_bytes(body[1..9].try_into().unwrap());
                     let jlen = u32::from_le_bytes(body[9..13].try_into().unwrap()) as usize;
                     if 13 + jlen <= body.len()
-                        && schedules_snapshot.as_ref().is_none_or(|(v, _)| version >= *v)
+                        && schedules.apply_legacy_snapshot(
+                            version,
+                            &body[13..13 + jlen],
+                            record_follower_schedule_deltas,
+                        )
                     {
-                        *schedules_snapshot = Some((version, body[13..13 + jlen].to_vec()));
                         *schedules_updated = true;
                     }
                 }
@@ -3625,15 +3976,51 @@ impl MetaJournal {
                         *ep_out = (*ep_out).max(ep);
                     }
                 }
+                META_TAG_SCHEDULE_UPSERT if body.len() >= 13 => {
+                    let version = u64::from_le_bytes(body[1..9].try_into().unwrap());
+                    let jlen = u32::from_le_bytes(body[9..13].try_into().unwrap()) as usize;
+                    if 13 + jlen <= body.len()
+                        && schedules.apply_upsert(
+                            version,
+                            &body[13..13 + jlen],
+                            record_follower_schedule_deltas,
+                        )
+                    {
+                        *schedules_updated = true;
+                    }
+                }
+                META_TAG_SCHEDULE_DELETE if body.len() >= 13 => {
+                    let version = u64::from_le_bytes(body[1..9].try_into().unwrap());
+                    let ns_len = u16::from_le_bytes(body[9..11].try_into().unwrap()) as usize;
+                    if 11 + ns_len + 2 <= body.len() {
+                        let ns = String::from_utf8_lossy(&body[11..11 + ns_len]).into_owned();
+                        let id_off = 11 + ns_len;
+                        let id_len =
+                            u16::from_le_bytes(body[id_off..id_off + 2].try_into().unwrap())
+                                as usize;
+                        if id_off + 2 + id_len <= body.len() {
+                            let sid = String::from_utf8_lossy(
+                                &body[id_off + 2..id_off + 2 + id_len],
+                            )
+                            .into_owned();
+                            if schedules.apply_delete(
+                                version,
+                                ns,
+                                sid,
+                                record_follower_schedule_deltas,
+                            ) {
+                                *schedules_updated = true;
+                            }
+                        }
+                    }
+                }
                 _ => {}
             }
-            pos += 16 + len;
-        }
-        pos
     }
 
 
 
+    #[allow(dead_code)]
     fn record_frame_offsets(base_off: u64, raw: &[u8], out: &mut Vec<u64>) {
         let mut pos = 0usize;
         while pos + 16 <= raw.len() {
@@ -3664,6 +4051,7 @@ impl MetaJournal {
             custom_compact_threshold_bytes: None,
             has_unverified_boot_tail: false,
             frame_offsets: Vec::new(),
+            track_pending_repl: true,
             pending_repl_offset: 0,
             pending_repl_bytes: Vec::new(),
             lag_detected_since_ms: 0,
@@ -3672,7 +4060,7 @@ impl MetaJournal {
             last_meta_catchup_served: [(u64::MAX, 0, 0); 4],
             last_known_leader_meta_len: 0,
             deleted_wf_seq: HashMap::new(),
-            schedules_snapshot: None,
+            schedules: MetaScheduleState::default(),
             schedules_dirty_for_follower: false,
             unsynced_writes: false,
             write_failed: false,
@@ -3710,26 +4098,60 @@ impl MetaJournal {
             .read(true)
             .write(true)
             .open(&path)?;
-        let raw = std::fs::read(&path)?;
+        let file_total_len = f.metadata()?.len();
         let mut deleted_wf_seq = HashMap::new();
-        let mut schedules_snapshot = None;
+        let mut schedules = MetaScheduleState::default();
         let mut sched_upd = false;
         let mut meta_epoch = 0u64;
-        let valid_len = Self::apply_frames_slice_with_delta(
-            &raw,
-            meta_map,
-            latest_root_by_wf,
-            run_id_to_root,
-            &mut deleted_wf_seq,
-            &mut schedules_snapshot,
-            &mut sched_upd,
-            None,
-            Some(&mut meta_epoch),
-        );
-        let mut frame_offsets = Vec::with_capacity(valid_len / 64);
-        Self::record_frame_offsets(0, &raw[..valid_len], &mut frame_offsets);
-        if valid_len < raw.len() {
-            f.set_len(valid_len as u64)?;
+        let mut frame_offsets = Vec::with_capacity((file_total_len as usize) / 128);
+        let mut valid_len = 0u64;
+        {
+            f.seek(SeekFrom::Start(0))?;
+            let mut reader = std::io::BufReader::with_capacity(256 * 1024, &mut f);
+            let mut hdr = [0u8; 16];
+            let mut body_buf: Vec<u8> = Vec::with_capacity(4096);
+            while valid_len + 16 <= file_total_len {
+                if reader.read_exact(&mut hdr).is_err() {
+                    break;
+                }
+                let magic = u32::from_le_bytes(hdr[0..4].try_into().unwrap());
+                let len = u32::from_le_bytes(hdr[4..8].try_into().unwrap()) as usize;
+                let expected_sum = u64::from_le_bytes(hdr[8..16].try_into().unwrap());
+                if magic != META_JOURNAL_MAGIC
+                    || len == 0
+                    || valid_len.saturating_add(16).saturating_add(len as u64) > file_total_len
+                {
+                    break;
+                }
+                body_buf.resize(len, 0);
+                if reader.read_exact(&mut body_buf).is_err() {
+                    break;
+                }
+                if xxh3_64(&body_buf) != expected_sum {
+                    break;
+                }
+                Self::apply_single_frame_body(
+                    &body_buf,
+                    meta_map,
+                    latest_root_by_wf,
+                    run_id_to_root,
+                    &mut deleted_wf_seq,
+                    &mut schedules,
+                    false,
+                    &mut sched_upd,
+                    None,
+                    Some(&mut meta_epoch),
+                );
+                frame_offsets.push(valid_len);
+                valid_len += 16 + len as u64;
+            }
+        }
+        if sched_upd {
+            schedules.full_sync_for_follower = true;
+        }
+        frame_offsets.shrink_to_fit();
+        if valid_len < file_total_len {
+            f.set_len(valid_len)?;
             f.sync_data()?;
         }
         f.seek(SeekFrom::End(0))?;
@@ -3737,22 +4159,23 @@ impl MetaJournal {
             data_dir: Some(data_dir.to_path_buf()),
             path: Some(path),
             file: Some(f),
-            file_len: valid_len as u64,
-            committed_meta_len: valid_len as u64,
+            file_len: valid_len,
+            committed_meta_len: valid_len,
             meta_epoch,
             last_compacted_len: 0,
             custom_compact_threshold_bytes: None,
             has_unverified_boot_tail: valid_len > 0,
             frame_offsets,
-            pending_repl_offset: valid_len as u64,
+            track_pending_repl: true,
+            pending_repl_offset: valid_len,
             pending_repl_bytes: Vec::new(),
             lag_detected_since_ms: 0,
             last_catchup_req_ms: 0,
             last_catchup_req_off: u64::MAX,
             last_meta_catchup_served: [(u64::MAX, 0, 0); 4],
-            last_known_leader_meta_len: valid_len as u64,
+            last_known_leader_meta_len: valid_len,
             deleted_wf_seq,
-            schedules_snapshot,
+            schedules,
             schedules_dirty_for_follower: sched_upd,
             unsynced_writes: false,
             write_failed: false,
@@ -3863,10 +4286,14 @@ impl MetaJournal {
                 self.unsynced_writes = true;
             }
         }
-        if self.pending_repl_bytes.is_empty() {
-            self.pending_repl_offset = self.file_len;
+        if self.track_pending_repl {
+            if self.pending_repl_bytes.is_empty() {
+                self.pending_repl_offset = self.file_len;
+            }
+            self.pending_repl_bytes.extend_from_slice(frame);
+        } else {
+            self.pending_repl_offset = self.file_len + frame.len() as u64;
         }
-        self.pending_repl_bytes.extend_from_slice(frame);
         self.frame_offsets.push(self.file_len);
         self.file_len += frame.len() as u64;
         true
@@ -4460,7 +4887,7 @@ impl MetaJournal {
             None => (0u8, Vec::new()),
             Some(ArchivedHistoryRef::Cas(t)) => (1u8, t.to_bytes().to_vec()),
             Some(inline @ ArchivedHistoryRef::InlineCompressed { .. }) => {
-                (2u8, inline.to_packed_raw())
+                (3u8, inline.to_packed_compressed())
             }
         };
         let mut body = Vec::with_capacity(26 + raw.len());
@@ -4486,13 +4913,52 @@ impl MetaJournal {
     }
 
     fn append_schedules_snapshot(&mut self, version: u64, json_bytes: &[u8]) {
-        self.schedules_snapshot = Some((version, json_bytes.to_vec()));
+        self.schedules.apply_legacy_snapshot(version, json_bytes, false);
         let mut body = Vec::with_capacity(13 + json_bytes.len());
         body.push(29u8);
         body.extend_from_slice(&version.to_le_bytes());
         body.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
         body.extend_from_slice(json_bytes);
         self.write_frame(&body);
+    }
+
+    fn append_schedule_delta(&mut self, delta: &crate::schedules::ScheduleDelta) {
+        match delta {
+            crate::schedules::ScheduleDelta::Upsert { version, item_json } => {
+                self.schedules.apply_upsert(*version, item_json, false);
+                let mut body = Vec::with_capacity(13 + item_json.len());
+                body.push(META_TAG_SCHEDULE_UPSERT);
+                body.extend_from_slice(&version.to_le_bytes());
+                body.extend_from_slice(&(item_json.len() as u32).to_le_bytes());
+                body.extend_from_slice(item_json);
+                self.write_frame(&body);
+            }
+            crate::schedules::ScheduleDelta::Delete {
+                version,
+                namespace,
+                schedule_id,
+            } => {
+                let ns_b = namespace.as_bytes();
+                let id_b = schedule_id.as_bytes();
+                if ns_b.len() > u16::MAX as usize || id_b.len() > u16::MAX as usize {
+                    return;
+                }
+                self.schedules.apply_delete(
+                    *version,
+                    namespace.clone(),
+                    schedule_id.clone(),
+                    false,
+                );
+                let mut body = Vec::with_capacity(13 + ns_b.len() + id_b.len());
+                body.push(META_TAG_SCHEDULE_DELETE);
+                body.extend_from_slice(&version.to_le_bytes());
+                body.extend_from_slice(&(ns_b.len() as u16).to_le_bytes());
+                body.extend_from_slice(ns_b);
+                body.extend_from_slice(&(id_b.len() as u16).to_le_bytes());
+                body.extend_from_slice(id_b);
+                self.write_frame(&body);
+            }
+        }
     }
 
     fn append_sticky_queue_meta(
@@ -4755,6 +5221,7 @@ impl MetaJournal {
             custom_compact_threshold_bytes: self.custom_compact_threshold_bytes,
             has_unverified_boot_tail: false,
             frame_offsets: Vec::new(),
+            track_pending_repl: false,
             pending_repl_offset: 0,
             pending_repl_bytes: Vec::new(),
             lag_detected_since_ms: 0,
@@ -4763,7 +5230,7 @@ impl MetaJournal {
             last_meta_catchup_served: [(u64::MAX, 0, 0); 4],
             last_known_leader_meta_len: 0,
             deleted_wf_seq: self.deleted_wf_seq.clone(),
-            schedules_snapshot: None,
+            schedules: MetaScheduleState::default(),
             schedules_dirty_for_follower: false,
             unsynced_writes: false,
             write_failed: false,
@@ -4774,7 +5241,17 @@ impl MetaJournal {
             rolled_back_meta: HashMap::new(),
         };
         compacted.append_compaction_epoch(new_epoch, committed_lsn);
-        if let Some((ver, ref jbytes)) = self.schedules_snapshot {
+        if !self.schedules.items.is_empty() {
+            let mut sorted_scheds: Vec<(&(String, String), &(u64, Vec<u8>))> =
+                self.schedules.items.iter().collect();
+            sorted_scheds.sort_by(|a, b| a.0.cmp(b.0));
+            for (_, (ver, item_json)) in sorted_scheds {
+                compacted.append_schedule_delta(&crate::schedules::ScheduleDelta::Upsert {
+                    version: *ver,
+                    item_json: item_json.clone(),
+                });
+            }
+        } else if let Some((ver, ref jbytes)) = self.schedules.legacy_snapshot {
             compacted.append_schedules_snapshot(ver, jbytes);
         }
         let mut sorted_roots: Vec<(u128, &WorkflowMeta)> =
@@ -4782,7 +5259,8 @@ impl MetaJournal {
         sorted_roots.sort_by_key(|&(rid, m)| (m.run_seq, m.started_at_ms, rid));
         compacted.append_root_snapshots(sorted_roots);
         compacted.pending_repl_bytes.clear();
-        let compacted_offsets = std::mem::take(&mut compacted.frame_offsets);
+        let mut compacted_offsets = std::mem::take(&mut compacted.frame_offsets);
+        compacted_offsets.shrink_to_fit();
         if compacted.write_failed {
             drop(compacted.file);
             let _ = std::fs::remove_file(&tmp_path);
@@ -5116,52 +5594,87 @@ impl MetaJournal {
     }
 }
 
+fn max_retained_closed_meta_roots() -> usize {
+    static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        std::env::var("FLUX_MAX_RETAINED_CLOSED_META_ROOTS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(4_096)
+    })
+}
+
 /// Bound `meta_map` & `run_id_to_root` growth under continuous multi-million-workflow traffic
-/// by pruning metadata for closed roots that have already been evicted from `ShardCore`'s hot slab.
+/// by pruning metadata for oldest fully-closed roots (all branches terminal!) beyond a bounded LRU.
+/// Never evicts any root with an active/running/cold-sleeping branch; `ArchivedTerminalTable` and
+/// SQLite visibility continue serving ID-reuse & closed visibility queries cleanly.
 fn prune_evicted_meta_roots(
     core: &ShardCore,
     meta_map: &mut HashMap<u128, WorkflowMeta>,
     latest_root_by_wf: &mut HashMap<(String, String), (u128, u32)>,
     run_id_to_root: &mut HashMap<String, (u128, u32)>,
     query_state: &mut ShardQueryState,
-    max_retained_roots: usize,
+    _max_retained_roots: usize,
 ) {
-    let effective_max = max_retained_roots
-        .max(core.exec_index_capacity().saturating_mul(6))
-        .max(24_576);
-    if meta_map.len() <= effective_max {
+    let max_closed = max_retained_closed_meta_roots();
+    if meta_map.len() <= max_closed {
         return;
     }
-    let target_keep = (effective_max * 3) / 4;
-    let mut to_remove = Vec::with_capacity(meta_map.len() - target_keep);
+    if meta_map.len() <= query_state.last_prune_active_roots.saturating_add(max_closed)
+        && query_state.prune_calls_since_scan < 256
+    {
+        query_state.prune_calls_since_scan = query_state.prune_calls_since_scan.saturating_add(1);
+        return;
+    }
+    query_state.prune_calls_since_scan = 0;
+
+    let mut active_roots = 0usize;
+    // (still_in_hot_slab, started_at_ms, run_seq, root_id, max_bid)
+    let mut closed_candidates: Vec<(bool, u64, u32, u128, u32)> = Vec::new();
     for (&root_id, m) in meta_map.iter() {
-        if meta_map.len() - to_remove.len() <= target_keep {
-            break;
-        }
         let ns_id = (xxh3_64(m.namespace.as_bytes()) as u32).max(1);
         let max_bid = m.next_branch_id.max(1);
-        let any_retained = (0..max_bid).any(|bid| {
+        let mut any_active = false;
+        let mut any_in_hot_slab = false;
+        for bid in 0..max_bid {
             let ek = ExecutionKey {
                 namespace_id: ns_id,
                 root_exec_id: root_id,
                 branch_id: bid,
             };
-            core.get_execution(&ek).is_some()
-                || core.is_cold_sleeping(&ek)
-                || core.get_archived_terminal(&ek).is_some()
-        });
-        if !any_retained {
-            to_remove.push((
-                root_id,
-                max_bid,
-                m.namespace.clone(),
-                m.workflow_id.clone(),
-                m.first_execution_run_id.clone(),
-            ));
+            if core.is_cold_sleeping(&ek) {
+                any_active = true;
+                break;
+            }
+            if let Some(slot) = core.get_execution(&ek) {
+                if !slot.status.is_terminal() && slot.status != ExecutionStatus::Pruned {
+                    any_active = true;
+                    break;
+                }
+                any_in_hot_slab = true;
+            }
+        }
+        if any_active {
+            active_roots += 1;
+        } else {
+            closed_candidates.push((any_in_hot_slab, m.started_at_ms, m.run_seq, root_id, max_bid));
         }
     }
-    for (root_id, max_bid, ns, wf_id, first_exec_run_id) in to_remove {
-        meta_map.remove(&root_id);
+    query_state.last_prune_active_roots = active_roots;
+    if closed_candidates.len() <= max_closed {
+        return;
+    }
+    // Evict oldest roots already evicted from the hot slab first, then oldest closed hot-slab roots.
+    closed_candidates.sort_unstable_by_key(|&(in_hot, started_ms, run_seq, root_id, _)| {
+        (in_hot, started_ms, run_seq, root_id)
+    });
+    let target_keep = (max_closed * 3) / 4;
+    let evict_count = closed_candidates.len().saturating_sub(target_keep);
+    for (_, _, _, root_id, max_bid) in closed_candidates.into_iter().take(evict_count) {
+        let Some(m) = meta_map.remove(&root_id) else {
+            continue;
+        };
         query_state.deadline_roots.remove(&root_id);
         query_state.reconcile_roots.remove(&root_id);
         query_state.standalone_roots.remove(&root_id);
@@ -5169,19 +5682,19 @@ fn prune_evicted_meta_roots(
         query_state
             .reconcile_pace
             .retain(|k, _| k.root_exec_id != root_id);
-        let wf_key = (ns, wf_id);
+        let wf_key = (m.namespace, m.workflow_id);
         if latest_root_by_wf
             .get(&wf_key)
             .is_some_and(|&(cur_root, _)| cur_root == root_id)
         {
             latest_root_by_wf.remove(&wf_key);
         }
-        if !first_exec_run_id.is_empty()
+        if !m.first_execution_run_id.is_empty()
             && run_id_to_root
-                .get(&first_exec_run_id)
+                .get(&m.first_execution_run_id)
                 .is_some_and(|&(r, _)| r == root_id)
         {
-            run_id_to_root.remove(&first_exec_run_id);
+            run_id_to_root.remove(&m.first_execution_run_id);
         }
         for bid in 0..max_bid {
             run_id_to_root.remove(&format_run_id_for_root(root_id, bid));
@@ -5194,6 +5707,10 @@ fn prune_evicted_meta_roots(
                 }
             }
         }
+        query_state
+            .updates
+            .closed_exec_lru
+            .retain(|&(r, _)| r != root_id);
     }
 }
 
@@ -5373,6 +5890,7 @@ fn make_run_links(meta: Option<&WorkflowMeta>) -> RunChainLinks<'_> {
         sticky_before_step: meta.map(|m| &m.sticky_before_step),
         pending_wft_attempt: 0,
         first_wft_delayed: false,
+        min_event_id_exclusive: None,
     }
 }
 
@@ -6276,34 +6794,137 @@ fn build_leased_wft_response<D: IoDriver>(
     if core.wal.local_durable_lsn().unwrap_or(0) < slot_snap.pending_commit_lsn {
         let _ = core.drain_wal_in_flight(driver);
     }
+    let cached_prev_id = if polled_via_sticky {
+        meta.and_then(|m| m.last_wft_started_event_id.get(&task.key.branch_id).copied())
+            .filter(|&id| id > 0)
+    } else {
+        None
+    };
     let mut cas_read_err: Option<String> = None;
-    let (mut history, prev_id, started_id) = synthesize_temporal_history_full(
-        &core.dag,
-        &slot_snap,
-        &run_id,
-        run_links,
-        &wf_type,
-        &tq_name,
-        act_names,
-        act_custom_ids,
-        sig_names,
-        act_policies,
-        act_timeouts,
-        None,
-        HistoryTailMode::WorkerPoll,
-        |ticket| {
-            let mut b = vec![0u8; ticket.byte_len as usize];
-            match core.cas.get_blob_into(driver, &mut core.pool, ticket, &mut b) {
-                Ok(()) => Some(b),
-                Err(e) => {
-                    if cas_read_err.is_none() {
-                        cas_read_err = Some(e.to_string());
-                    }
-                    None
-                }
+    let (mut history, prev_id, started_id) = if polled_via_sticky {
+        let hint_prev_id = match cached_prev_id {
+            Some(id) => id,
+            None => {
+                // Cold path (e.g. post-restart): zero-CAS dry run computes the exact
+                // `previous_started_event_id` watermark without reading any CAS blobs or
+                // allocating any `HistoryEvent` protobufs.
+                let mut dry_links = run_links;
+                dry_links.min_event_id_exclusive = Some(i64::MAX);
+                let (_, exact_prev_id, _) = synthesize_temporal_history_full(
+                    &core.dag,
+                    &slot_snap,
+                    &run_id,
+                    dry_links,
+                    &wf_type,
+                    &tq_name,
+                    act_names,
+                    act_custom_ids,
+                    sig_names,
+                    act_policies,
+                    act_timeouts,
+                    None,
+                    HistoryTailMode::WorkerPoll,
+                    |_| None,
+                );
+                exact_prev_id
             }
-        },
-    );
+        };
+        let mut inc_links = run_links;
+        inc_links.min_event_id_exclusive = (hint_prev_id > 0).then_some(hint_prev_id);
+        let (mut hist, exact_prev_id, started_id) = synthesize_temporal_history_full(
+            &core.dag,
+            &slot_snap,
+            &run_id,
+            inc_links,
+            &wf_type,
+            &tq_name,
+            act_names,
+            act_custom_ids,
+            sig_names,
+            act_policies,
+            act_timeouts,
+            None,
+            HistoryTailMode::WorkerPoll,
+            |ticket| {
+                let mut b = vec![0u8; ticket.byte_len as usize];
+                match core.cas.get_blob_into(driver, &mut core.pool, ticket, &mut b) {
+                    Ok(()) => Some(b),
+                    Err(e) => {
+                        if cas_read_err.is_none() {
+                            cas_read_err = Some(e.to_string());
+                        }
+                        None
+                    }
+                }
+            },
+        );
+        if cas_read_err.is_none() && exact_prev_id < hint_prev_id {
+            // Hint was stale/higher than exact watermark (e.g. after reset); re-synthesize
+            // incrementally from the exact watermark.
+            let mut exact_links = run_links;
+            exact_links.min_event_id_exclusive = (exact_prev_id > 0).then_some(exact_prev_id);
+            synthesize_temporal_history_full(
+                &core.dag,
+                &slot_snap,
+                &run_id,
+                exact_links,
+                &wf_type,
+                &tq_name,
+                act_names,
+                act_custom_ids,
+                sig_names,
+                act_policies,
+                act_timeouts,
+                None,
+                HistoryTailMode::WorkerPoll,
+                |ticket| {
+                    let mut b = vec![0u8; ticket.byte_len as usize];
+                    match core.cas.get_blob_into(driver, &mut core.pool, ticket, &mut b) {
+                        Ok(()) => Some(b),
+                        Err(e) => {
+                            if cas_read_err.is_none() {
+                                cas_read_err = Some(e.to_string());
+                            }
+                            None
+                        }
+                    }
+                },
+            )
+        } else {
+            if exact_prev_id > hint_prev_id {
+                hist.events.retain(|e| e.event_id > exact_prev_id);
+            }
+            (hist, exact_prev_id, started_id)
+        }
+    } else {
+        synthesize_temporal_history_full(
+            &core.dag,
+            &slot_snap,
+            &run_id,
+            run_links,
+            &wf_type,
+            &tq_name,
+            act_names,
+            act_custom_ids,
+            sig_names,
+            act_policies,
+            act_timeouts,
+            None,
+            HistoryTailMode::WorkerPoll,
+            |ticket| {
+                let mut b = vec![0u8; ticket.byte_len as usize];
+                match core.cas.get_blob_into(driver, &mut core.pool, ticket, &mut b) {
+                    Ok(()) => Some(b),
+                    Err(e) => {
+                        if cas_read_err.is_none() {
+                            cas_read_err = Some(e.to_string());
+                        }
+                        None
+                    }
+                }
+            },
+        )
+    };
     if let Some(err_msg) = cas_read_err {
         let _ = core.release_workflow_task_lease(task.key);
         if let Some(m) = meta_map.get_mut(&task.key.root_exec_id) {
@@ -6333,12 +6954,12 @@ fn build_leased_wft_response<D: IoDriver>(
         .updates
         .build_pending_protocol_messages(task.key, wft_sched_id);
 
-    let mut skipped_prefix = 0usize;
-    if polled_via_sticky && prev_id > 0 {
-        let full_len = history.events.len();
+    let skipped_prefix = if polled_via_sticky && prev_id > 0 {
         history.events.retain(|e| e.event_id > prev_id);
-        skipped_prefix = full_len.saturating_sub(history.events.len());
-    }
+        prev_id as usize
+    } else {
+        0usize
+    };
 
     let snap_lsn = core.wal.next_lsn().saturating_sub(1);
     let mut wft_next_page_token = Vec::new();
@@ -6365,14 +6986,21 @@ fn build_leased_wft_response<D: IoDriver>(
 
     let attached_queries = attach_buffered_queries_to_wft(task.key, query_state, buffered_ops);
     let wf_ns = meta.map(|m| m.namespace.as_str()).unwrap_or(ns_norm);
+    let task_token = encode_fenced_wft_token_for_ns(
+        wf_ns,
+        task.key,
+        task.lease_epoch,
+        wft_epoch,
+        core.quorum.term(),
+    );
+    if started_id > 0 {
+        if let Some(m) = meta_map.get_mut(&task.key.root_exec_id) {
+            m.last_wft_started_event_id
+                .insert(task.key.branch_id, started_id);
+        }
+    }
     Ok(PollWorkflowTaskQueueResponse {
-        task_token: encode_fenced_wft_token_for_ns(
-            wf_ns,
-            task.key,
-            task.lease_epoch,
-            wft_epoch,
-            core.quorum.term(),
-        ),
+        task_token,
         workflow_execution: Some(WorkflowExecution {
             workflow_id: wf_id,
             run_id,
@@ -6585,11 +7213,7 @@ fn archive_closed_history_to_cas_or_meta<D: IoDriver>(
         let empty_sigs = HashMap::new();
         let empty_policies = HashMap::new();
         let empty_timeouts = HashMap::new();
-        let eff_memo = meta.and_then(|m| m.effective_memo(key.branch_id));
-        let eff_sa = meta.and_then(|m| m.effective_search_attributes(key.branch_id));
-        let mut run_links = make_run_links(meta);
-        run_links.memo = eff_memo.as_ref();
-        run_links.search_attributes = eff_sa.as_ref();
+        let run_links = make_run_links(meta);
         let (h, _, _) = synthesize_temporal_history_full_with_step_kind(
             &core.dag,
             &slot_snap,
@@ -6642,7 +7266,7 @@ fn archive_closed_history_to_cas_or_meta<D: IoDriver>(
         let _ = core.register_archived_history_cas_ticket(driver, t);
     }
     let packed = pack_archived_inline_with_tickets(&ref_tickets, &encoded_hist);
-    let href_opt = if packed.len() <= 16_384 {
+    let href_opt = if packed.len() <= 2_048 {
         Some(ArchivedHistoryRef::from_inline_raw(&packed))
     } else {
         match core.prepare_payload_with_pins(driver, &packed, &[]) {
@@ -6650,30 +7274,30 @@ fn archive_closed_history_to_cas_or_meta<D: IoDriver>(
                 let _ = core.register_archived_history_cas_ticket(driver, ticket);
                 Some(ArchivedHistoryRef::Cas(ticket))
             }
-            _ => None,
+            _ => Some(ArchivedHistoryRef::from_inline_raw(&packed)),
         }
     };
     if let (Some(href), Some(m)) = (href_opt, meta_map.get_mut(&key.root_exec_id)) {
-        let mut body = Vec::with_capacity(26 + packed.len());
-        body.push(27u8);
-        body.extend_from_slice(&key.root_exec_id.to_le_bytes());
-        body.extend_from_slice(&key.branch_id.to_le_bytes());
-        match &href {
-            ArchivedHistoryRef::Cas(t) => {
-                body.push(1u8);
-                body.extend_from_slice(&40u32.to_le_bytes());
-                body.extend_from_slice(&t.to_bytes());
-            }
-            ArchivedHistoryRef::InlineCompressed { .. } => {
-                body.push(2u8);
-                body.extend_from_slice(&(packed.len() as u32).to_le_bytes());
-                body.extend_from_slice(&packed);
-            }
-        }
-        meta_journal.write_frame(&body);
+        meta_journal.append_archived_history_ref(key.root_exec_id, key.branch_id, Some(&href));
         m.archived_history_blobs.insert(key.branch_id, href);
         m.activity_inputs
             .retain(|&(bid, _), _| bid != key.branch_id);
+        let ns_id = (xxh3_64(m.namespace.as_bytes()) as u32).max(1);
+        let max_bid = m.next_branch_id.max(1);
+        let has_live_branch = (0..max_bid).any(|bid| {
+            let ek = ExecutionKey {
+                namespace_id: ns_id,
+                root_exec_id: key.root_exec_id,
+                branch_id: bid,
+            };
+            core.is_cold_sleeping(&ek)
+                || core
+                    .get_execution(&ek)
+                    .is_some_and(|s| !s.status.is_terminal() && s.status != ExecutionStatus::Pruned)
+        });
+        if !has_live_branch {
+            m.strip_for_closed_branch();
+        }
     }
 }
 
@@ -8001,6 +8625,7 @@ struct PriorityShardInner {
 struct PriorityShardSender {
     state: Arc<(std::sync::Mutex<PriorityShardInner>, std::sync::Condvar)>,
     queued_repl_frames: Arc<AtomicUsize>,
+    #[allow(dead_code)]
     repl_space_notify: Arc<Notify>,
 }
 
@@ -8385,6 +9010,7 @@ fn build_vis_item_from_slot(
         branch_id: slot.key.branch_id,
         total_branches,
         step_count: slot.next_step_seq,
+        billable_steps: slot.billable_step_count,
         start_time_ms: start_ms,
         close_time_ms: close_ms_opt,
         duration_ms: dur_ms,
@@ -8446,6 +9072,7 @@ fn build_vis_item_from_archived(
         branch_id: arch.key.branch_id,
         total_branches,
         step_count: arch.last_step_seq.saturating_add(1),
+        billable_steps: arch.billable_step_count,
         start_time_ms: start_ms,
         close_time_ms: Some(close_ms),
         duration_ms: close_ms.saturating_sub(start_ms),
@@ -8495,6 +9122,7 @@ fn build_vis_item_for_pruned(
         branch_id,
         total_branches: meta.next_branch_id.max(1),
         step_count: fallback_step_count.max(1),
+        billable_steps: fallback_step_count.max(1),
         start_time_ms: start_ms,
         close_time_ms: Some(close_ms),
         duration_ms: close_ms.saturating_sub(start_ms),
@@ -9348,62 +9976,97 @@ fn handle_ui_shard_inspect_on_core<D: IoDriver>(
                 }
 
                 let _ = core.drain_wal_in_flight(driver);
-                let empty_names = HashMap::new();
-                let empty_custom_ids = HashMap::new();
-                let empty_sigs = HashMap::new();
-                let empty_policies = HashMap::new();
-                let empty_timeouts = HashMap::new();
-                let eff_memo = meta.and_then(|m| m.effective_memo(key.branch_id));
-                let eff_sa = meta.and_then(|m| m.effective_search_attributes(key.branch_id));
-                let mut run_links = make_run_links(meta);
-                run_links.memo = eff_memo.as_ref();
-                run_links.search_attributes = eff_sa.as_ref();
+                let archived_deep_opt: Option<History> = if slot_snap.status.is_terminal() {
+                    meta.and_then(|m| m.archived_history_blobs.get(&key.branch_id))
+                        .and_then(|href| match href {
+                            ArchivedHistoryRef::InlineCompressed {
+                                compressed_body, ..
+                            } => {
+                                let body = ArchivedHistoryRef::decompress_body(compressed_body);
+                                History::decode(body.as_slice()).ok()
+                            }
+                            ArchivedHistoryRef::Cas(ticket) => {
+                                if !core.cas.contains_ticket(ticket) {
+                                    return None;
+                                }
+                                let mut buf = vec![0u8; ticket.byte_len as usize];
+                                core.cas
+                                    .get_blob_into(driver, &mut core.pool, ticket, &mut buf)
+                                    .ok()
+                                    .and_then(|()| {
+                                        let (_, body) =
+                                            unpack_archived_inline_tickets_and_body(&buf);
+                                        History::decode(body).ok()
+                                    })
+                            }
+                        })
+                } else {
+                    None
+                };
+                let history = if let Some(mut archived_h) = archived_deep_opt {
+                    let _ = resolve_archived_cas_refs_in_history(
+                        core,
+                        driver,
+                        &mut archived_h,
+                        true,
+                        None,
+                    );
+                    archived_h
+                } else {
+                    let empty_names = HashMap::new();
+                    let empty_custom_ids = HashMap::new();
+                    let empty_sigs = HashMap::new();
+                    let empty_policies = HashMap::new();
+                    let empty_timeouts = HashMap::new();
+                    let run_links = make_run_links(meta);
 
-                let (history, _, _) = synthesize_temporal_history_full_with_step_kind(
-                    &core.dag,
-                    &slot_snap,
-                    &summary.run_id,
-                    run_links,
-                    &summary.workflow_type,
-                    &summary.task_queue,
-                    meta.map(|m| &m.activity_names).unwrap_or(&empty_names),
-                    meta.map(|m| &m.activity_custom_ids)
-                        .unwrap_or(&empty_custom_ids),
-                    meta.map(|m| &m.signal_names).unwrap_or(&empty_sigs),
-                    meta.map(|m| &m.activity_policies)
-                        .unwrap_or(&empty_policies),
-                    meta.map(|m| &m.activity_timeouts)
-                        .unwrap_or(&empty_timeouts),
-                    max_vis_lsn,
-                    HistoryTailMode::ExternalRead,
-                    |step_kind, ticket| {
-                        let is_raw_payloads_step = matches!(
-                            step_kind,
-                            FusedStepKind::WorkflowStarted
-                                | FusedStepKind::ActivityScheduled
-                                | FusedStepKind::ActivityCompleted
-                                | FusedStepKind::WorkflowSignaled
-                                | FusedStepKind::WorkflowCompleted
-                        );
-                        if is_raw_payloads_step && ticket.byte_len > 65_536 {
-                            let hex = crate::single_node_auth::encode_hex_32(&ticket.blake3_256);
-                            let s = format!(
-                                "{UI_CAS_MARKER_STR_PREFIX}{}:{hex}",
-                                ticket.byte_len
+                    let (h, _, _) = synthesize_temporal_history_full_with_step_kind(
+                        &core.dag,
+                        &slot_snap,
+                        &summary.run_id,
+                        run_links,
+                        &summary.workflow_type,
+                        &summary.task_queue,
+                        meta.map(|m| &m.activity_names).unwrap_or(&empty_names),
+                        meta.map(|m| &m.activity_custom_ids)
+                            .unwrap_or(&empty_custom_ids),
+                        meta.map(|m| &m.signal_names).unwrap_or(&empty_sigs),
+                        meta.map(|m| &m.activity_policies)
+                            .unwrap_or(&empty_policies),
+                        meta.map(|m| &m.activity_timeouts)
+                            .unwrap_or(&empty_timeouts),
+                        max_vis_lsn,
+                        HistoryTailMode::ExternalRead,
+                        |step_kind, ticket| {
+                            let is_raw_payloads_step = matches!(
+                                step_kind,
+                                FusedStepKind::WorkflowStarted
+                                    | FusedStepKind::ActivityScheduled
+                                    | FusedStepKind::ActivityCompleted
+                                    | FusedStepKind::WorkflowSignaled
+                                    | FusedStepKind::WorkflowCompleted
                             );
-                            let mut marker =
-                                Vec::with_capacity(FLUX_CAS_PREVIEW_V1_PREFIX.len() + s.len());
-                            marker.extend_from_slice(FLUX_CAS_PREVIEW_V1_PREFIX);
-                            marker.extend_from_slice(s.as_bytes());
-                            return Some(marker);
-                        }
-                        let mut b = vec![0u8; ticket.byte_len as usize];
-                        core.cas
-                            .get_blob_into(driver, &mut core.pool, ticket, &mut b)
-                            .ok()
-                            .map(|()| b)
-                    },
-                );
+                            if is_raw_payloads_step && ticket.byte_len > 65_536 {
+                                let hex = crate::single_node_auth::encode_hex_32(&ticket.blake3_256);
+                                let s = format!(
+                                    "{UI_CAS_MARKER_STR_PREFIX}{}:{hex}",
+                                    ticket.byte_len
+                                );
+                                let mut marker =
+                                    Vec::with_capacity(FLUX_CAS_PREVIEW_V1_PREFIX.len() + s.len());
+                                marker.extend_from_slice(FLUX_CAS_PREVIEW_V1_PREFIX);
+                                marker.extend_from_slice(s.as_bytes());
+                                return Some(marker);
+                            }
+                            let mut b = vec![0u8; ticket.byte_len as usize];
+                            core.cas
+                                .get_blob_into(driver, &mut core.pool, ticket, &mut b)
+                                .ok()
+                                .map(|()| b)
+                        },
+                    );
+                    h
+                };
 
                 let first_run = meta
                     .map(|m| m.first_execution_run_id.clone())
@@ -9431,6 +10094,36 @@ fn handle_ui_shard_inspect_on_core<D: IoDriver>(
                                 .cloned()
                                 .unwrap_or_else(|| aid.to_string());
                             act_last_failures.insert(act_id_str, fail.message.clone());
+                        }
+                    }
+                }
+                if act_last_failures.is_empty() {
+                    let mut sched_eid_to_id: HashMap<i64, String> = HashMap::new();
+                    for ev in &history.events {
+                        match ev.attributes {
+                            Some(
+                                history_event::Attributes::ActivityTaskScheduledEventAttributes(
+                                    ref a,
+                                ),
+                            ) => {
+                                sched_eid_to_id.insert(ev.event_id, a.activity_id.clone());
+                            }
+                            Some(
+                                history_event::Attributes::ActivityTaskStartedEventAttributes(
+                                    ref a,
+                                ),
+                            ) => {
+                                if let (Some(aid_str), Some(ref f)) = (
+                                    sched_eid_to_id.get(&a.scheduled_event_id),
+                                    a.last_failure.as_ref(),
+                                ) {
+                                    if !f.message.is_empty() {
+                                        act_last_failures
+                                            .insert(aid_str.clone(), f.message.clone());
+                                    }
+                                }
+                            }
+                            _ => {}
                         }
                     }
                 }
@@ -9758,11 +10451,15 @@ fn handle_ui_shard_inspect_on_core<D: IoDriver>(
             let mut trunk_cas_bytes = 0u64;
             let mut trunk_inline_bytes = 0u64;
             let mut trunk_steps: Vec<DagStepItem> = Vec::new();
+            let mut trunk_billable_steps = 0u32;
 
             for &cidx in &trunk_chunk_chain {
                 let mut raw_steps = Vec::new();
                 core.dag.visit_chunk_steps(cidx, |st| raw_steps.push(*st));
                 for st in &raw_steps {
+                    if st.kind.is_billable_step() {
+                        trunk_billable_steps = trunk_billable_steps.saturating_add(1);
+                    }
                     let (item, t_opt) = step_to_dag_step_item(st, 0, core, driver, meta);
                     if let Some(t) = t_opt {
                         unique_cas.insert(t.blake3_256, t.byte_len as u64);
@@ -9899,6 +10596,7 @@ fn handle_ui_shard_inspect_on_core<D: IoDriver>(
                         is_pruned,
                         fork_step: fork_point_step,
                         step_count: vis_item.step_count.max(steps.len() as u32),
+                        billable_steps: vis_item.billable_steps,
                         diverged_steps_count: div_cnt,
                         start_time_ms: vis_item.start_time_ms,
                         close_time_ms: vis_item.close_time_ms,
@@ -9934,6 +10632,7 @@ fn handle_ui_shard_inspect_on_core<D: IoDriver>(
                         is_pruned: false,
                         fork_step: fork_point_step,
                         step_count: vis_item.step_count,
+                        billable_steps: vis_item.billable_steps,
                         diverged_steps_count: steps
                             .iter()
                             .filter(|s| s.step_seq > fork_point_step)
@@ -9963,6 +10662,7 @@ fn handle_ui_shard_inspect_on_core<D: IoDriver>(
                         is_pruned: true,
                         fork_step: fork_point_step,
                         step_count: trunk_step_count.max(1),
+                        billable_steps: trunk_billable_steps.max(1),
                         diverged_steps_count: 0,
                         start_time_ms: start_ms,
                         close_time_ms: Some(now.max(start_ms)),
@@ -10714,14 +11414,18 @@ fn sync_single_root_archived_and_sticky<D: IoDriver>(
     for href in m.archived_history_blobs.values() {
         match href {
             ArchivedHistoryRef::Cas(ticket) => {
-                if verify_on_disk || core.cas.contains_ticket(ticket) {
+                if verify_on_disk {
                     let _ = core.register_archived_history_cas_ticket(driver, *ticket);
+                } else {
+                    let _ = core.register_archived_history_cas_ticket_lazy(ticket);
                 }
             }
             ArchivedHistoryRef::InlineCompressed { tickets, .. } => {
                 for t in tickets.iter() {
-                    if verify_on_disk || core.cas.contains_ticket(t) {
+                    if verify_on_disk {
                         let _ = core.register_archived_history_cas_ticket(driver, *t);
+                    } else {
+                        let _ = core.register_archived_history_cas_ticket_lazy(t);
                     }
                 }
             }
@@ -10761,25 +11465,39 @@ fn sync_follower_schedules_if_dirty(
     }
     meta_journal.schedules_dirty_for_follower = false;
     if shard_id != 0 || core.quorum.role() == ReplicaRole::Leader {
+        meta_journal.schedules.pending_follower_deltas.clear();
+        meta_journal.schedules.full_sync_for_follower = false;
         return;
     }
-    let Some((ver, ref json_bytes)) = meta_journal.schedules_snapshot else {
-        return;
-    };
+    let full_sync = meta_journal.schedules.full_sync_for_follower;
+    meta_journal.schedules.full_sync_for_follower = false;
+    let pending_deltas = std::mem::take(&mut meta_journal.schedules.pending_follower_deltas);
     if let Some(ref eng) = query_state.schedule_engine {
-        let _ = eng.apply_replicated_snapshot_json(ver, json_bytes);
+        if full_sync {
+            if let Some((ver, json_bytes)) = meta_journal.schedules.snapshot_json() {
+                let _ = eng.apply_replicated_snapshot_json(ver, &json_bytes);
+            }
+        } else if !pending_deltas.is_empty() {
+            for delta in &pending_deltas {
+                let _ = eng.apply_replicated_delta(delta);
+            }
+        } else if let Some((ver, json_bytes)) = meta_journal.schedules.snapshot_json() {
+            let _ = eng.apply_replicated_snapshot_json(ver, &json_bytes);
+        }
     } else if let Some(ref ddir) = meta_journal.data_dir {
-        let sched_path = ddir.join("flux.schedules.json");
-        let tmp_path = ddir.join("flux.schedules.json.repl.tmp");
-        if let Ok(mut f) = OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .open(&tmp_path)
-        {
-            if f.write_all(json_bytes).is_ok() && f.sync_all().is_ok() {
-                drop(f);
-                let _ = std::fs::rename(&tmp_path, &sched_path);
+        if let Some((_, json_bytes)) = meta_journal.schedules.snapshot_json() {
+            let sched_path = ddir.join("flux.schedules.json");
+            let tmp_path = ddir.join("flux.schedules.json.repl.tmp");
+            if let Ok(mut f) = OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .write(true)
+                .open(&tmp_path)
+            {
+                if f.write_all(&json_bytes).is_ok() && f.sync_all().is_ok() {
+                    drop(f);
+                    let _ = std::fs::rename(&tmp_path, &sched_path);
+                }
             }
         }
     }
@@ -10940,6 +11658,19 @@ impl ShardEdgeHandle {
             .map_err(|_| "shard-0 channel closed".to_string())?;
         rx.await
             .map_err(|_| "shard-0 dropped schedule replication reply".to_string())?
+            .map_err(|st| st.message().to_string())
+    }
+
+    pub async fn replicate_schedule_delta(
+        &self,
+        delta: crate::schedules::ScheduleDelta,
+    ) -> Result<(), String> {
+        let (tx, rx) = oneshot::channel();
+        self.tx
+            .send(ShardRpcCommand::ReplicateScheduleDelta { delta, reply: tx })
+            .map_err(|_| "shard-0 channel closed".to_string())?;
+        rx.await
+            .map_err(|_| "shard-0 dropped schedule delta replication reply".to_string())?
             .map_err(|st| st.message().to_string())
     }
 
@@ -11104,6 +11835,9 @@ impl ShardEdgeHandle {
                     Err(_) => MetaJournal::empty(),
                 };
 
+                if core.quorum.cluster_size() <= 1 {
+                    meta_journal.track_pending_repl = false;
+                }
                 if core.quorum.cluster_size() == 1 || core.quorum.role() == ReplicaRole::Leader {
                     meta_journal.has_unverified_boot_tail = false;
                     rehydrate_hot_slot_inputs(
@@ -11132,7 +11866,7 @@ impl ShardEdgeHandle {
                     &mut driver,
                     &meta_map,
                     query_state.sticky_cache.as_ref(),
-                    true,
+                    false,
                 );
                 let _ = boot_tx.send(Ok(()));
 
@@ -12348,6 +13082,10 @@ impl ShardEdgeHandle {
                     let _ = reply.send(Err(not_leader));
                     return;
                 }
+                ShardRpcCommand::ReplicateScheduleDelta { reply, .. } => {
+                    let _ = reply.send(Err(not_leader));
+                    return;
+                }
                 ShardRpcCommand::MutatePendingActivity { reply, .. } => {
                     let _ = reply.send(Err(not_leader));
                     return;
@@ -12499,14 +13237,17 @@ impl ShardEdgeHandle {
             }
             ShardRpcCommand::AttachScheduleEngine(eng) => {
                 if shard_id == 0 && core.quorum.role() != ReplicaRole::Leader {
-                    if let Some((ver, ref jbytes)) = meta_journal.schedules_snapshot {
-                        let _ = eng.apply_replicated_snapshot_json(ver, jbytes);
+                    if let Some((ver, jbytes)) = meta_journal.schedules.snapshot_json() {
+                        let _ = eng.apply_replicated_snapshot_json(ver, &jbytes);
                     }
+                    meta_journal.schedules.pending_follower_deltas.clear();
+                    meta_journal.schedules.full_sync_for_follower = false;
+                    meta_journal.schedules_dirty_for_follower = false;
                 }
                 query_state.schedule_engine = Some(eng);
             }
             ShardRpcCommand::GetReplicatedSchedulesSnapshot { reply } => {
-                let _ = reply.send(meta_journal.schedules_snapshot.clone());
+                let _ = reply.send(meta_journal.schedules.snapshot_json());
             }
             ShardRpcCommand::MutatePendingActivity {
                 namespace,
@@ -13021,6 +13762,36 @@ impl ShardEdgeHandle {
                 reply,
             } => {
                 meta_journal.append_schedules_snapshot(version, &json_bytes);
+                if let Err(e) = Self::seal_broadcast_and_reap(
+                    shard_id,
+                    core,
+                    driver,
+                    meta_journal,
+                    peer_stub.as_ref(),
+                    outbound_scratch,
+                ) {
+                    let _ = reply.send(Err(e));
+                } else if core.quorum.cluster_size() == 1 || core.wal.next_lsn() == 0 {
+                    meta_journal.mark_committed_up_to(meta_journal.file_len());
+                    let _ = reply.send(Ok(()));
+                } else {
+                    let req_lsn = core.wal.next_lsn().saturating_sub(1);
+                    Self::complete_or_park_reply_on_quorum(
+                        core,
+                        meta_journal,
+                        req_lsn,
+                        0,
+                        quorum_waiters,
+                        notify_wf,
+                        notify_act,
+                        notify_done,
+                        reply,
+                        || (),
+                    );
+                }
+            }
+            ShardRpcCommand::ReplicateScheduleDelta { delta, reply } => {
+                meta_journal.append_schedule_delta(&delta);
                 if let Err(e) = Self::seal_broadcast_and_reap(
                     shard_id,
                     core,
@@ -16284,6 +17055,7 @@ impl ShardEdgeHandle {
                                     }
                                     if core.wal.has_staged_records()
                                         || meta_journal.has_pending_repl()
+                                        || meta_journal.unsynced_writes
                                     {
                                         Self::seal_broadcast_and_reap(
                                             shard_id,
@@ -22692,46 +23464,125 @@ impl ShardEdgeHandle {
                         } else {
                             let _ = core.drain_wal_in_flight(driver);
                             let mut cas_read_err: Option<String> = None;
-                            let (mut history, _, _) = synthesize_temporal_history_full(
-                                &core.dag,
-                                &slot_snap,
-                                &effective_run_id,
-                                run_links,
-                                wf_type,
-                                tq_name,
-                                act_names,
-                                act_custom_ids,
-                                sig_names,
-                                act_policies,
-                                act_timeouts,
-                                max_vis_lsn,
-                                tail_mode,
-                                |ticket| {
-                                    if is_preview_only && ticket.byte_len > 65_536 {
-                                        let mut marker =
-                                            Vec::with_capacity(FLUX_CAS_PREVIEW_V1_PREFIX.len() + 40);
-                                        marker.extend_from_slice(FLUX_CAS_PREVIEW_V1_PREFIX);
-                                        marker.extend_from_slice(
-                                            format!("[CAS blob: {} bytes]", ticket.byte_len)
-                                                .as_bytes(),
-                                        );
-                                        return Some(marker);
-                                    }
-                                    let mut b = vec![0u8; ticket.byte_len as usize];
-                                    match core
-                                        .cas
-                                        .get_blob_into(driver, &mut core.pool, ticket, &mut b)
-                                    {
-                                        Ok(()) => Some(b),
-                                        Err(e) => {
-                                            if cas_read_err.is_none() {
-                                                cas_read_err = Some(e.to_string());
+                            let can_use_archived_hot = slot_snap.status.is_terminal()
+                                && wft_snap_lsn.is_none()
+                                && query_snap_lsn.is_none()
+                                && max_vis_lsn.is_none_or(|vis| {
+                                    core.dag
+                                        .last_step_of_lineage(slot_snap.dag_head_chunk_idx)
+                                        .map(|s| s.lsn)
+                                        .unwrap_or(slot_snap.created_lsn)
+                                        <= vis
+                                });
+                            let archived_hot_opt: Option<History> = if can_use_archived_hot {
+                                meta.and_then(|m| m.archived_history_blobs.get(&key.branch_id))
+                                    .and_then(|href| match href {
+                                        ArchivedHistoryRef::InlineCompressed {
+                                            compressed_body,
+                                            ..
+                                        } => {
+                                            let body =
+                                                ArchivedHistoryRef::decompress_body(compressed_body);
+                                            History::decode(body.as_slice()).ok()
+                                        }
+                                        ArchivedHistoryRef::Cas(ticket) => {
+                                            if !core.cas.contains_ticket(ticket) {
+                                                return None;
                                             }
-                                            None
+                                            let mut buf = vec![0u8; ticket.byte_len as usize];
+                                            core.cas
+                                                .get_blob_into(
+                                                    driver,
+                                                    &mut core.pool,
+                                                    ticket,
+                                                    &mut buf,
+                                                )
+                                                .ok()
+                                                .and_then(|()| {
+                                                    let (_, body) =
+                                                        unpack_archived_inline_tickets_and_body(
+                                                            &buf,
+                                                        );
+                                                    History::decode(body).ok()
+                                                })
+                                        }
+                                    })
+                            } else {
+                                None
+                            };
+                            let mut history = if let Some(mut archived_h) = archived_hot_opt {
+                                if let Err(err_msg) = resolve_archived_cas_refs_in_history(
+                                    core,
+                                    driver,
+                                    &mut archived_h,
+                                    is_preview_only,
+                                    None,
+                                ) {
+                                    cas_read_err = Some(err_msg);
+                                }
+                                if slot_snap.status == ExecutionStatus::ContinuedAsNew {
+                                    if let Some(next_rid) =
+                                        resolve_can_next_run_id(core, meta, &key)
+                                    {
+                                        for ev in &mut archived_h.events {
+                                            if let Some(
+                                                history_event::Attributes::WorkflowExecutionContinuedAsNewEventAttributes(
+                                                    ref mut can,
+                                                ),
+                                            ) = ev.attributes
+                                            {
+                                                if can.new_execution_run_id.is_empty() {
+                                                    can.new_execution_run_id = next_rid.clone();
+                                                }
+                                            }
                                         }
                                     }
-                                },
-                            );
+                                }
+                                archived_h
+                            } else {
+                                let (h, _, _) = synthesize_temporal_history_full(
+                                    &core.dag,
+                                    &slot_snap,
+                                    &effective_run_id,
+                                    run_links,
+                                    wf_type,
+                                    tq_name,
+                                    act_names,
+                                    act_custom_ids,
+                                    sig_names,
+                                    act_policies,
+                                    act_timeouts,
+                                    max_vis_lsn,
+                                    tail_mode,
+                                    |ticket| {
+                                        if is_preview_only && ticket.byte_len > 65_536 {
+                                            let mut marker = Vec::with_capacity(
+                                                FLUX_CAS_PREVIEW_V1_PREFIX.len() + 40,
+                                            );
+                                            marker.extend_from_slice(FLUX_CAS_PREVIEW_V1_PREFIX);
+                                            marker.extend_from_slice(
+                                                format!("[CAS blob: {} bytes]", ticket.byte_len)
+                                                    .as_bytes(),
+                                            );
+                                            return Some(marker);
+                                        }
+                                        let mut b = vec![0u8; ticket.byte_len as usize];
+                                        match core
+                                            .cas
+                                            .get_blob_into(driver, &mut core.pool, ticket, &mut b)
+                                        {
+                                            Ok(()) => Some(b),
+                                            Err(e) => {
+                                                if cas_read_err.is_none() {
+                                                    cas_read_err = Some(e.to_string());
+                                                }
+                                                None
+                                            }
+                                        }
+                                    },
+                                );
+                                h
+                            };
                             if let Some(err_msg) = cas_read_err {
                                 Err(Status::data_loss(format!(
                                     "CAS blob verification failed during history readback: {err_msg}"
@@ -24230,6 +25081,7 @@ impl ShardEdgeHandle {
                             task_queue: tq,
                             status: status_str,
                             step_count: slot.next_step_seq,
+                            billable_steps: slot.billable_step_count,
                             last_active_ms: slot.last_active_ms,
                         });
                     });
@@ -27531,7 +28383,7 @@ impl ShardEdgeHandle {
                 query_state.visibility = Some(vis);
             }
             ShardRpcCommand::AttachStickyCache(sc) => {
-                sync_archived_and_sticky_from_meta(core, driver, meta_map, Some(&sc), true);
+                sync_archived_and_sticky_from_meta(core, driver, meta_map, Some(&sc), false);
                 query_state.sticky_cache = Some(sc);
             }
             ShardRpcCommand::RollbackPolledActivity { key, activity_id } => {
@@ -28299,6 +29151,24 @@ fn validate_failure_durations(failure: Option<&Failure>, field: &str) -> Result<
         cur = f.cause.as_deref();
     }
     Ok(())
+}
+
+/// Returns `true` iff a `RespondWorkflowTaskCompleted` command represents a billable user action
+/// (excluding workflow closures, cancellations, protocol messages, and internal housekeeping).
+#[inline]
+pub(crate) fn is_billable_wft_command(cmd_type: i32) -> bool {
+    matches!(
+        cmd_type,
+        COMMAND_TYPE_SCHEDULE_ACTIVITY_TASK
+            | COMMAND_TYPE_START_TIMER
+            | COMMAND_TYPE_RECORD_MARKER
+            | COMMAND_TYPE_CONTINUE_AS_NEW_WORKFLOW_EXECUTION
+            | COMMAND_TYPE_START_CHILD_WORKFLOW_EXECUTION
+            | COMMAND_TYPE_SIGNAL_EXTERNAL_WORKFLOW_EXECUTION
+            | COMMAND_TYPE_UPSERT_WORKFLOW_SEARCH_ATTRIBUTES
+            | COMMAND_TYPE_MODIFY_WORKFLOW_PROPERTIES
+            | COMMAND_TYPE_SCHEDULE_NEXUS_OPERATION
+    )
 }
 
 #[inline]
@@ -29710,9 +30580,9 @@ impl NamedService for TemporalWorkflowServiceServer {
 }
 
 async fn gunzip_grpc_request_bounded(
-    req: HttpRequest<BoxBody>,
+    req: HttpRequest<TonicBody>,
     max_decompressed_bytes: usize,
-) -> Result<HttpRequest<BoxBody>, Status> {
+) -> Result<HttpRequest<TonicBody>, Status> {
     let is_gzip = req
         .headers()
         .get("grpc-encoding")
@@ -29792,9 +30662,7 @@ async fn gunzip_grpc_request_bounded(
         }
     }
     parts.headers.remove("grpc-encoding");
-    let new_body: BoxBody = http_body_util::Full::new(bytes::Bytes::from(out))
-        .map_err(|never| match never {})
-        .boxed_unsync();
+    let new_body = TonicBody::new(http_body_util::Full::new(bytes::Bytes::from(out)));
     Ok(HttpRequest::from_parts(parts, new_body))
 }
 
@@ -29832,8 +30700,8 @@ fn extract_grpc_status_from_headers(headers: &tonic::codegen::http::HeaderMap) -
     Some(Status::new(tonic::Code::from_i32(code_num), msg))
 }
 
-impl tonic::codegen::Service<HttpRequest<BoxBody>> for TemporalWorkflowServiceServer {
-    type Response = HttpResponse<BoxBody>;
+impl tonic::codegen::Service<HttpRequest<TonicBody>> for TemporalWorkflowServiceServer {
+    type Response = HttpResponse<TonicBody>;
     type Error = Infallible;
     type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
 
@@ -29841,7 +30709,7 @@ impl tonic::codegen::Service<HttpRequest<BoxBody>> for TemporalWorkflowServiceSe
         Poll::Ready(Ok(()))
     }
 
-    fn call(&mut self, req: HttpRequest<BoxBody>) -> Self::Future {
+    fn call(&mut self, req: HttpRequest<TonicBody>) -> Self::Future {
         let svc_clone = self.clone();
         Box::pin(async move {
             let captured_rpc_err: Arc<std::sync::Mutex<Option<Status>>> =
@@ -30413,6 +31281,8 @@ impl tonic::codegen::Service<HttpRequest<BoxBody>> for TemporalWorkflowServiceSe
                                             match fwd {
                                                 Ok(resp) => {
                                                     charge_guard.commit();
+                                                    svc.telemetry
+                                                        .record_billable_steps(&inner.namespace, 1);
                                                     return Ok(Response::new(resp));
                                                 }
                                                 Err(st)
@@ -30447,6 +31317,10 @@ impl tonic::codegen::Service<HttpRequest<BoxBody>> for TemporalWorkflowServiceSe
                                     })? {
                                         Ok(resp) => {
                                             charge_guard.commit();
+                                            if !is_forwarded {
+                                                svc.telemetry
+                                                    .record_billable_steps(&inner.namespace, 1);
+                                            }
                                             return Ok(Response::new(resp));
                                         }
                                         Err(st)
@@ -31067,25 +31941,33 @@ impl tonic::codegen::Service<HttpRequest<BoxBody>> for TemporalWorkflowServiceSe
                                 if !inner.messages.is_empty() {
                                     svc.license_guard.check_new_workflow_admission()?;
                                 }
-                                let mut charge_guard = if !is_forwarded {
-                                    let standalone_msgs = inner
-                                        .messages
-                                        .iter()
-                                        .filter(|pm| {
-                                            !inner.commands.iter().any(|c| {
-                                                c.command_type == COMMAND_TYPE_PROTOCOL_MESSAGE
-                                                    && c.protocol_msg_attrs()
-                                                        .is_some_and(|a| a.message_id == pm.id)
-                                            })
+                                let billable_ns = if !inner.namespace.trim().is_empty() {
+                                    inner.namespace.trim().to_string()
+                                } else {
+                                    scope
+                                        .tenant_namespace()
+                                        .map(|s| s.to_string())
+                                        .unwrap_or_else(|| "default".to_string())
+                                };
+                                let standalone_msgs = inner
+                                    .messages
+                                    .iter()
+                                    .filter(|pm| {
+                                        !inner.commands.iter().any(|c| {
+                                            c.command_type == COMMAND_TYPE_PROTOCOL_MESSAGE
+                                                && c.protocol_msg_attrs()
+                                                    .is_some_and(|a| a.message_id == pm.id)
                                         })
-                                        .count();
-                                    let actions =
-                                        (inner.commands.len() + standalone_msgs) as u64;
-                                    if actions > 0 {
-                                        scope.charge_billable_actions_guarded(actions)?
-                                    } else {
-                                        BillableActionGuard::noop()
-                                    }
+                                    })
+                                    .count();
+                                let billable_actions = (inner
+                                    .commands
+                                    .iter()
+                                    .filter(|c| is_billable_wft_command(c.command_type))
+                                    .count()
+                                    + standalone_msgs) as u64;
+                                let mut charge_guard = if !is_forwarded && billable_actions > 0 {
+                                    scope.charge_billable_actions_guarded(billable_actions)?
                                 } else {
                                     BillableActionGuard::noop()
                                 };
@@ -31126,6 +32008,12 @@ impl tonic::codegen::Service<HttpRequest<BoxBody>> for TemporalWorkflowServiceSe
                                     {
                                         if fwd.is_ok() {
                                             charge_guard.commit();
+                                            if billable_actions > 0 {
+                                                svc.telemetry.record_billable_steps(
+                                                    &billable_ns,
+                                                    billable_actions,
+                                                );
+                                            }
                                             if !recorded_sticky_on_edge {
                                                 if let Some((ref st_name, _)) = sticky_pair {
                                                     if let Ok((tok_key, _)) =
@@ -31168,6 +32056,10 @@ impl tonic::codegen::Service<HttpRequest<BoxBody>> for TemporalWorkflowServiceSe
                                     .await
                                     .map_err(|_| Status::unavailable("request dropped by the shard; retry"))??;
                                 charge_guard.commit();
+                                if !is_forwarded && billable_actions > 0 {
+                                    svc.telemetry
+                                        .record_billable_steps(&billable_ns, billable_actions);
+                                }
                                 Ok(Response::new(resp))
                             }
                         }
@@ -31995,6 +32887,7 @@ impl tonic::codegen::Service<HttpRequest<BoxBody>> for TemporalWorkflowServiceSe
                                     .map(|e| e.workflow_id.as_str())
                                     .unwrap_or("");
                                 let s = svc.route_by_ns_workflow_id(&inner.namespace, wf_id).clone();
+                                let ns_for_bill = inner.namespace.clone();
                                 if !is_forwarded {
                                     if let Some(fwd) = svc
                                         .forward_unary_to_leader(
@@ -32007,6 +32900,7 @@ impl tonic::codegen::Service<HttpRequest<BoxBody>> for TemporalWorkflowServiceSe
                                     {
                                         if fwd.is_ok() {
                                             charge_guard.commit();
+                                            svc.telemetry.record_billable_steps(&ns_for_bill, 1);
                                         }
                                         return fwd.map(Response::new);
                                     }
@@ -32021,6 +32915,9 @@ impl tonic::codegen::Service<HttpRequest<BoxBody>> for TemporalWorkflowServiceSe
                                     .await
                                     .map_err(|_| Status::unavailable("request dropped by the shard; retry"))??;
                                 charge_guard.commit();
+                                if !is_forwarded {
+                                    svc.telemetry.record_billable_steps(&ns_for_bill, 1);
+                                }
                                 Ok(Response::new(resp))
                             }
                         }
@@ -32162,6 +33059,12 @@ impl tonic::codegen::Service<HttpRequest<BoxBody>> for TemporalWorkflowServiceSe
                                                     });
                                                 if !was_noop_dup {
                                                     fork_charge_guard.commit();
+                                                    if let Some((bc, _, _)) = fork_parsed_args {
+                                                        svc.telemetry.record_billable_steps(
+                                                            &inner.namespace,
+                                                            u64::from(bc.max(1)),
+                                                        );
+                                                    }
                                                 }
                                             }
                                         }
@@ -32177,6 +33080,7 @@ impl tonic::codegen::Service<HttpRequest<BoxBody>> for TemporalWorkflowServiceSe
                                             workflow_id: wf_id.to_string(),
                                             run_id: format_run_id(0),
                                         });
+                                    let fork_ns = inner.namespace.clone();
                                     let fork_resp = dispatch_fork_awaiting_turn_boundary(
                                         &s,
                                         ForkWorkflowExecutionRequest {
@@ -32190,6 +33094,12 @@ impl tonic::codegen::Service<HttpRequest<BoxBody>> for TemporalWorkflowServiceSe
                                     .await?;
                                     if fork_resp.fork_latency_ns > 0 {
                                         fork_charge_guard.commit();
+                                        if !is_forwarded {
+                                            svc.telemetry.record_billable_steps(
+                                                &fork_ns,
+                                                u64::from(branch_count.max(1)),
+                                            );
+                                        }
                                     }
                                     let mut json_buf = String::with_capacity(512);
                                     let _ = write!(
@@ -32595,14 +33505,23 @@ impl tonic::codegen::Service<HttpRequest<BoxBody>> for TemporalWorkflowServiceSe
                                         if let Ok(ref resp) = fwd {
                                             if resp.fork_latency_ns > 0 {
                                                 charge_guard.commit();
+                                                svc.telemetry.record_billable_steps(
+                                                    &inner.namespace,
+                                                    u64::from(inner.branch_count.max(1)),
+                                                );
                                             }
                                         }
                                         return fwd.map(Response::new);
                                     }
                                 }
+                                let fork_ns = inner.namespace.clone();
+                                let fork_cnt = u64::from(inner.branch_count.max(1));
                                 let resp = dispatch_fork_awaiting_turn_boundary(&s, inner).await?;
                                 if resp.fork_latency_ns > 0 {
                                     charge_guard.commit();
+                                    if !is_forwarded {
+                                        svc.telemetry.record_billable_steps(&fork_ns, fork_cnt);
+                                    }
                                 }
                                 Ok(Response::new(resp))
                             }
@@ -32772,6 +33691,8 @@ impl tonic::codegen::Service<HttpRequest<BoxBody>> for TemporalWorkflowServiceSe
                                             match fwd {
                                                 Ok(resp) => {
                                                     charge_guard.commit();
+                                                    svc.telemetry
+                                                        .record_billable_steps(&inner.namespace, 2);
                                                     return Ok(Response::new(resp));
                                                 }
                                                 Err(st)
@@ -32806,6 +33727,10 @@ impl tonic::codegen::Service<HttpRequest<BoxBody>> for TemporalWorkflowServiceSe
                                     })? {
                                         Ok(resp) => {
                                             charge_guard.commit();
+                                            if !is_forwarded {
+                                                svc.telemetry
+                                                    .record_billable_steps(&inner.namespace, 2);
+                                            }
                                             return Ok(Response::new(resp));
                                         }
                                         Err(st)
@@ -33283,11 +34208,14 @@ impl tonic::codegen::Service<HttpRequest<BoxBody>> for TemporalWorkflowServiceSe
                                     {
                                         if fwd.is_ok() {
                                             charge_guard.commit();
+                                            svc.telemetry
+                                                .record_billable_steps(&inner.namespace, 1);
                                         }
                                         return fwd.map(Response::new);
                                     }
                                 }
                                 let ns_copy = inner.namespace.clone();
+                                let ns_for_bill = ns_copy.clone();
                                 let (tx, rx) = oneshot::channel();
                                 s.tx.send(ShardRpcCommand::UpdateWorkflow {
                                     req: inner,
@@ -33338,6 +34266,9 @@ impl tonic::codegen::Service<HttpRequest<BoxBody>> for TemporalWorkflowServiceSe
                                 };
                                 if out_res.is_ok() {
                                     charge_guard.commit();
+                                    if !is_forwarded {
+                                        svc.telemetry.record_billable_steps(&ns_for_bill, 1);
+                                    }
                                 }
                                 out_res
                             }
@@ -35349,6 +36280,7 @@ mod customer_reliability_tests {
             task_queue: "キュー🚀🔥日本語テストQueue".to_string(),
             status: "Running".to_string(),
             step_count: 7,
+            billable_steps: 4,
             last_active_ms: 1_700_000_000_000,
         }];
         let table = format_workflows_table(&wfs);
@@ -37025,14 +37957,14 @@ mod track_b_hardening_tests {
         let mock_addr = mock_listener.local_addr().unwrap();
         #[derive(Clone)]
         struct DeadlineMockSvc;
-        impl tonic::codegen::Service<HttpRequest<BoxBody>> for DeadlineMockSvc {
-            type Response = HttpResponse<BoxBody>;
+        impl tonic::codegen::Service<HttpRequest<TonicBody>> for DeadlineMockSvc {
+            type Response = HttpResponse<TonicBody>;
             type Error = Infallible;
             type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
             fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
                 Poll::Ready(Ok(()))
             }
-            fn call(&mut self, _req: HttpRequest<BoxBody>) -> Self::Future {
+            fn call(&mut self, _req: HttpRequest<TonicBody>) -> Self::Future {
                 Box::pin(async move { Ok(Status::deadline_exceeded("slow query").into_http()) })
             }
         }
@@ -40673,6 +41605,1179 @@ mod track_b_hardening_tests {
         assert_eq!(not_found.code(), tonic::Code::NotFound);
     }
 
+
+    #[test]
+    fn test_wave2_schedule_deltas_refkind3_compaction_and_billable_command_classifier() {
+        // 1. Billable WFT command classifier matches specification exactly.
+        for billable in [
+            COMMAND_TYPE_SCHEDULE_ACTIVITY_TASK,
+            COMMAND_TYPE_START_TIMER,
+            COMMAND_TYPE_RECORD_MARKER,
+            COMMAND_TYPE_CONTINUE_AS_NEW_WORKFLOW_EXECUTION,
+            COMMAND_TYPE_START_CHILD_WORKFLOW_EXECUTION,
+            COMMAND_TYPE_SIGNAL_EXTERNAL_WORKFLOW_EXECUTION,
+            COMMAND_TYPE_UPSERT_WORKFLOW_SEARCH_ATTRIBUTES,
+            COMMAND_TYPE_MODIFY_WORKFLOW_PROPERTIES,
+            COMMAND_TYPE_SCHEDULE_NEXUS_OPERATION,
+        ] {
+            assert!(
+                is_billable_wft_command(billable),
+                "command {billable} must be billable"
+            );
+        }
+        for non_billable in [
+            COMMAND_TYPE_COMPLETE_WORKFLOW_EXECUTION,
+            COMMAND_TYPE_FAIL_WORKFLOW_EXECUTION,
+            COMMAND_TYPE_CANCEL_WORKFLOW_EXECUTION,
+            COMMAND_TYPE_CANCEL_TIMER,
+            COMMAND_TYPE_REQUEST_CANCEL_ACTIVITY_TASK,
+            COMMAND_TYPE_REQUEST_CANCEL_EXTERNAL_WORKFLOW_EXECUTION,
+            COMMAND_TYPE_PROTOCOL_MESSAGE,
+            COMMAND_TYPE_REQUEST_CANCEL_NEXUS_OPERATION,
+        ] {
+            assert!(
+                !is_billable_wft_command(non_billable),
+                "command {non_billable} must NOT be billable"
+            );
+        }
+
+        // 2. MetaJournal schedule delta frames (64/65), per-item compaction, ref_kind = 3,
+        //    and single-node pending_repl_bytes skip.
+        let dir = ScopedTestDir::new("wave2_meta_deltas");
+        let mut mm = HashMap::new();
+        let mut lr = HashMap::new();
+        let mut rr = HashMap::new();
+        let mut mj = MetaJournal::open_and_replay(&dir.0, 0, 0, &mut mm, &mut lr, &mut rr).unwrap();
+        mj.track_pending_repl = false;
+
+        let item_a = crate::schedules::ScheduleItem {
+            schedule_id: "sched-a".to_string(),
+            namespace: "ns-a".to_string(),
+            workflow_type: "WfA".to_string(),
+            ..Default::default()
+        };
+        let item_b = crate::schedules::ScheduleItem {
+            schedule_id: "sched-b".to_string(),
+            namespace: "ns-a".to_string(),
+            workflow_type: "WfB".to_string(),
+            ..Default::default()
+        };
+        mj.append_schedule_delta(&crate::schedules::ScheduleDelta::Upsert {
+            version: 1,
+            item_json: serde_json::to_vec(&item_a).unwrap(),
+        });
+        mj.append_schedule_delta(&crate::schedules::ScheduleDelta::Upsert {
+            version: 2,
+            item_json: serde_json::to_vec(&item_b).unwrap(),
+        });
+        mj.append_schedule_delta(&crate::schedules::ScheduleDelta::Delete {
+            version: 3,
+            namespace: "ns-a".to_string(),
+            schedule_id: "sched-a".to_string(),
+        });
+        assert!(
+            mj.pending_repl_bytes.is_empty(),
+            "single-node MetaJournal must skip appending to pending_repl_bytes"
+        );
+
+        let root_id = 0x1234_5678u128;
+        let mut wm = WorkflowMeta::new_base(
+            "ns-a".to_string(),
+            "wf-1".to_string(),
+            "WfA".to_string(),
+            "tq-1".to_string(),
+            "req-1".to_string(),
+            format_run_id_for_root(root_id, 0),
+            String::new(),
+            None,
+            0,
+            1000,
+        );
+        let inline_hist = History {
+            events: vec![HistoryEvent {
+                event_id: 1,
+                event_type: EVENT_TYPE_WORKFLOW_EXECUTION_STARTED,
+                ..Default::default()
+            }],
+        }
+        .encode_to_vec();
+        let href = ArchivedHistoryRef::from_inline_raw(&inline_hist);
+        wm.archived_history_blobs.insert(0, href);
+        wm.activity_names.insert((0, 1), "act-1".to_string());
+        wm.strip_for_closed_branch();
+        assert!(wm.activity_names.is_empty());
+        assert!(wm.stripped_on_close);
+        mj.append_root_snapshots(vec![(root_id, &wm)]);
+        mm.insert(root_id, wm);
+
+        // Compact and verify per-item META_TAG_SCHEDULE_UPSERT frames (no tag 29) + BufReader replay.
+        assert!(mj.compact_meta_journal_with_threshold(1, true, 1, 1, 1, &mm));
+        let compacted_raw = std::fs::read(dir.0.join("shard_0_r0.flux.meta")).unwrap();
+        let mut tags = Vec::new();
+        let mut pos = 0usize;
+        while pos + 16 <= compacted_raw.len() {
+            let len = u32::from_le_bytes(compacted_raw[pos + 4..pos + 8].try_into().unwrap()) as usize;
+            let body = &compacted_raw[pos + 16..pos + 16 + len];
+            tags.push(body[0]);
+            if body[0] == 27 {
+                assert_eq!(body[21], 3, "compacted inline archive must emit ref_kind = 3");
+            }
+            pos += 16 + len;
+        }
+        assert!(tags.contains(&META_TAG_SCHEDULE_UPSERT));
+        assert!(!tags.contains(&29), "compaction must emit tag 64 deltas, not monolithic tag 29");
+
+        let mut mm2 = HashMap::new();
+        let mut lr2 = HashMap::new();
+        let mut rr2 = HashMap::new();
+        let mj2 = MetaJournal::open_and_replay(&dir.0, 0, 0, &mut mm2, &mut lr2, &mut rr2).unwrap();
+        assert_eq!(mj2.schedules.items.len(), 1);
+        assert!(mj2.schedules.items.contains_key(&("ns-a".to_string(), "sched-b".to_string())));
+        let replayed_ref = mm2
+            .get(&root_id)
+            .and_then(|m| m.archived_history_blobs.get(&0))
+            .expect("replayed ref_kind=3 archived history");
+        match replayed_ref {
+            ArchivedHistoryRef::InlineCompressed { compressed_body, .. } => {
+                let raw = ArchivedHistoryRef::decompress_body(compressed_body);
+                let h = History::decode(raw.as_slice()).unwrap();
+                assert_eq!(h.events.len(), 1);
+                assert_eq!(h.events[0].event_id, 1);
+            }
+            ArchivedHistoryRef::Cas(_) => panic!("expected inline compressed ref"),
+        }
+    }
+
+    #[test]
+    fn test_incremental_sticky_history_synthesis_10_turn_differential_parity_and_zero_old_cas_reads() {
+        use crate::activity_parity::ActivityAttemptMeta;
+        use crate::history_synth::{RecordedWftFailure, SignalOrigin, WftRetry, WftWorkerAttrs};
+        use flux_core::{
+            DagArena, ExecutionKey, ExecutionSlot, ExecutionStatus, FusedStepKind, HotStepEntry,
+            STEP_AUX_ACT_WAS_STARTED, STEP_AUX_SAME_TURN_CONT,
+        };
+        use flux_io::HugeArena;
+
+        struct Harness {
+            _arena: HugeArena,
+            dag: DagArena,
+            root_exec_id: u128,
+            run_id: String,
+            chunk_idx: u32,
+            cas_store: HashMap<CasTicket, Vec<u8>>,
+            next_sector: u32,
+            step_seq: u32,
+            lsn: u64,
+            now_ms: u64,
+            turn_cas_tickets: Vec<Vec<CasTicket>>,
+            activity_names: HashMap<(u32, u32), String>,
+            activity_custom_ids: HashMap<(u32, u32), String>,
+            signal_names: HashMap<u32, String>,
+            activity_policies: HashMap<(u32, u32), RetryPolicy>,
+            activity_timeouts: HashMap<(u32, u32), ActivityTimeoutAttr>,
+            timer_custom_ids: HashMap<(u32, u32), String>,
+            activity_heartbeat_details: HashMap<(u32, u32), Payloads>,
+            signal_headers: HashMap<u32, Header>,
+            signal_origins: HashMap<u32, SignalOrigin>,
+            activity_attempts: crate::activity_parity::ActivityAttemptMap,
+            recorded_wft_failures: HashMap<(u32, u32), Vec<RecordedWftFailure>>,
+            sticky_after_turn: HashMap<(u32, u32), String>,
+            step_cmd_meta: HashMap<(u32, u32), StepCmdMeta>,
+            wft_sdk_metadata: HashMap<(u32, u32), WorkflowTaskCompletedMetadata>,
+            wft_workers: BTreeMap<(u32, u32), WftWorkerAttrs>,
+            leased_worker: WftWorkerAttrs,
+        }
+
+        impl Harness {
+            fn new() -> Self {
+                let mut arena = HugeArena::new(4 * 1024 * 1024).unwrap();
+                let mut dag = DagArena::from_arena(&mut arena, 64, 512);
+                let root_exec_id = 0xDEAD_BEEF_CAFE_0010u128;
+                let chunk_idx = dag.alloc_root_chunk(root_exec_id, 0, 0).unwrap();
+                let mut wft_workers = BTreeMap::new();
+                wft_workers.insert(
+                    (0, 0),
+                    WftWorkerAttrs {
+                        identity: "sticky-worker-1".to_string(),
+                        binary_checksum: "build-v1".to_string(),
+                        ..Default::default()
+                    },
+                );
+                Self {
+                    _arena: arena,
+                    dag,
+                    root_exec_id,
+                    run_id: format_run_id_for_root(root_exec_id, 0),
+                    chunk_idx,
+                    cas_store: HashMap::new(),
+                    next_sector: 1,
+                    step_seq: 0,
+                    lsn: 1,
+                    now_ms: 1_700_000_000_000,
+                    turn_cas_tickets: vec![Vec::new(); 11],
+                    activity_names: HashMap::new(),
+                    activity_custom_ids: HashMap::new(),
+                    signal_names: HashMap::new(),
+                    activity_policies: HashMap::new(),
+                    activity_timeouts: HashMap::new(),
+                    timer_custom_ids: HashMap::new(),
+                    activity_heartbeat_details: HashMap::new(),
+                    signal_headers: HashMap::new(),
+                    signal_origins: HashMap::new(),
+                    activity_attempts: HashMap::new(),
+                    recorded_wft_failures: HashMap::new(),
+                    sticky_after_turn: HashMap::new(),
+                    step_cmd_meta: HashMap::new(),
+                    wft_sdk_metadata: HashMap::new(),
+                    wft_workers,
+                    leased_worker: WftWorkerAttrs {
+                        identity: "sticky-worker-1".to_string(),
+                        binary_checksum: "build-v1".to_string(),
+                        ..Default::default()
+                    },
+                }
+            }
+
+            fn put_cas(&mut self, raw: Vec<u8>) -> CasTicket {
+                assert!(
+                    raw.len() > 1024,
+                    "CAS payload in test must exceed 1 KiB (got {})",
+                    raw.len()
+                );
+                let hash = blake3::hash(&raw);
+                let ticket = CasTicket {
+                    blake3_256: *hash.as_bytes(),
+                    byte_len: raw.len() as u32,
+                    start_sector: self.next_sector,
+                };
+                self.next_sector += (raw.len() as u32).div_ceil(4096).max(1);
+                self.cas_store.insert(ticket, raw);
+                ticket
+            }
+
+            #[allow(clippy::too_many_arguments)]
+            fn push_step(
+                &mut self,
+                turn_idx: usize,
+                kind: FusedStepKind,
+                aid: u32,
+                aux: u32,
+                inline_payload: &[u8],
+                cas_ticket: Option<CasTicket>,
+                wft_started_ms: u64,
+            ) -> u32 {
+                self.now_ms += 50;
+                let seq = self.step_seq;
+                self.step_seq += 1;
+                let entry = HotStepEntry::from_payload_with_aux(
+                    seq,
+                    kind,
+                    aid,
+                    aux,
+                    inline_payload,
+                    cas_ticket,
+                )
+                .with_ts(self.now_ms)
+                .with_wft_started(wft_started_ms)
+                .with_lsn(self.lsn);
+                self.lsn += 1;
+                if let Some(t) = cas_ticket {
+                    self.turn_cas_tickets[turn_idx].push(t);
+                }
+                self.dag.append_step(self.chunk_idx, entry).unwrap();
+                seq
+            }
+
+            fn run_links(&self) -> RunChainLinks<'_> {
+                RunChainLinks {
+                    workflow_id: "wf-10-turn-sticky",
+                    namespace: "default",
+                    timer_custom_ids: Some(&self.timer_custom_ids),
+                    activity_heartbeat_details: Some(&self.activity_heartbeat_details),
+                    signal_headers: Some(&self.signal_headers),
+                    signal_origins: Some(&self.signal_origins),
+                    activity_attempts: Some(&self.activity_attempts),
+                    recorded_wft_failures: Some(&self.recorded_wft_failures),
+                    sticky_after_turn: Some(&self.sticky_after_turn),
+                    step_cmd_meta: Some(&self.step_cmd_meta),
+                    wft_sdk_metadata: Some(&self.wft_sdk_metadata),
+                    wft_workers: Some(&self.wft_workers),
+                    leased_wft_worker: Some(&self.leased_worker),
+                    ..Default::default()
+                }
+            }
+
+            fn verify_turn(&self, turn: usize) -> (usize, usize, Vec<CasTicket>, i64, i64) {
+                let mut slot = ExecutionSlot::new_ready(
+                    ExecutionKey {
+                        namespace_id: 1,
+                        root_exec_id: self.root_exec_id,
+                        branch_id: 0,
+                    },
+                    1,
+                    self.chunk_idx,
+                    self.step_seq,
+                    self.now_ms,
+                    1,
+                );
+                slot.leased_wft_epoch = 1;
+                slot.leased_wft_step_seq = self.step_seq;
+                slot.leased_wft_started_ms = self.now_ms + 10;
+                slot.workflow_task_leased = true;
+                slot.status = ExecutionStatus::WorkflowTurnReady;
+
+                let base_links = self.run_links();
+                let mut full_reads = 0usize;
+                let (full_hist, full_prev_id, full_started_id) = synthesize_temporal_history_full(
+                    &self.dag,
+                    &slot,
+                    &self.run_id,
+                    base_links,
+                    "MultiFeatureStickyWf",
+                    "main-tq",
+                    &self.activity_names,
+                    &self.activity_custom_ids,
+                    &self.signal_names,
+                    &self.activity_policies,
+                    &self.activity_timeouts,
+                    None,
+                    HistoryTailMode::WorkerPoll,
+                    |t| {
+                        full_reads += 1;
+                        self.cas_store.get(t).cloned()
+                    },
+                );
+
+                // Zero-CAS dry-run must read 0 CAS blobs, emit 0 events, and yield exact IDs.
+                let mut dry_reads = 0usize;
+                let mut dry_links = base_links;
+                dry_links.min_event_id_exclusive = Some(i64::MAX);
+                let (dry_hist, dry_prev_id, dry_started_id) = synthesize_temporal_history_full(
+                    &self.dag,
+                    &slot,
+                    &self.run_id,
+                    dry_links,
+                    "MultiFeatureStickyWf",
+                    "main-tq",
+                    &self.activity_names,
+                    &self.activity_custom_ids,
+                    &self.signal_names,
+                    &self.activity_policies,
+                    &self.activity_timeouts,
+                    None,
+                    HistoryTailMode::WorkerPoll,
+                    |t| {
+                        dry_reads += 1;
+                        self.cas_store.get(t).cloned()
+                    },
+                );
+                assert_eq!(dry_reads, 0, "turn {turn}: dry run must perform 0 CAS reads");
+                assert!(
+                    dry_hist.events.is_empty(),
+                    "turn {turn}: dry run must allocate 0 HistoryEvents"
+                );
+                assert_eq!(dry_prev_id, full_prev_id, "turn {turn}: dry prev_id mismatch");
+                assert_eq!(
+                    dry_started_id, full_started_id,
+                    "turn {turn}: dry started_id mismatch"
+                );
+
+                // Incremental sticky synthesis with `min_event_id_exclusive = Some(prev_id)`.
+                let mut inc_reads = 0usize;
+                let mut inc_tickets = Vec::new();
+                let mut inc_links = base_links;
+                inc_links.min_event_id_exclusive = (full_prev_id > 0).then_some(full_prev_id);
+                let (inc_hist, inc_prev_id, inc_started_id) = synthesize_temporal_history_full(
+                    &self.dag,
+                    &slot,
+                    &self.run_id,
+                    inc_links,
+                    "MultiFeatureStickyWf",
+                    "main-tq",
+                    &self.activity_names,
+                    &self.activity_custom_ids,
+                    &self.signal_names,
+                    &self.activity_policies,
+                    &self.activity_timeouts,
+                    None,
+                    HistoryTailMode::WorkerPoll,
+                    |t| {
+                        inc_reads += 1;
+                        inc_tickets.push(*t);
+                        self.cas_store.get(t).cloned()
+                    },
+                );
+
+                let full_tail: Vec<HistoryEvent> = full_hist
+                    .events
+                    .into_iter()
+                    .filter(|e| e.event_id > full_prev_id)
+                    .collect();
+                assert_eq!(inc_prev_id, full_prev_id, "turn {turn}: prev_id mismatch");
+                assert_eq!(
+                    inc_started_id, full_started_id,
+                    "turn {turn}: started_id mismatch"
+                );
+                assert_eq!(
+                    inc_hist.events, full_tail,
+                    "turn {turn}: incremental sticky events MUST be 100% bit-for-bit identical to full tail!"
+                );
+                (full_reads, inc_reads, inc_tickets, full_prev_id, full_started_id)
+            }
+        }
+
+        let make_big_payloads = |tag: &str| -> Vec<u8> {
+            let body = format!("{tag}:{}", "X".repeat(2400));
+            Payloads::from_single_bytes(body.into_bytes()).encode_to_vec()
+        };
+
+        let mut h = Harness::new();
+
+        // Turn 1 trigger: WorkflowStarted with >2 KiB CAS input.
+        let wf_input_ticket = h.put_cas(make_big_payloads("wf-start-input"));
+        h.push_step(1, FusedStepKind::WorkflowStarted, 0, 1, &[], Some(wf_input_ticket), 0);
+        let (f1, i1, _, prev1, _) = h.verify_turn(1);
+        assert_eq!(prev1, 0);
+        assert_eq!(f1, 1);
+        assert_eq!(i1, 1);
+
+        // Turn 1 commands -> Turn 2 trigger:
+        // Schedule Activity 1 (>2 KiB CAS input) + Start Timer 1 (custom id), Activity 1 completes (>2 KiB CAS output).
+        let wft1_start = h.now_ms + 10;
+        h.activity_names.insert((0, 1), "FetchContext".to_string());
+        h.activity_custom_ids.insert((0, 1), "act-custom-1".to_string());
+        h.activity_policies.insert(
+            (0, 1),
+            RetryPolicy {
+                maximum_attempts: 3,
+                ..Default::default()
+            },
+        );
+        h.activity_timeouts.insert(
+            (0, 1),
+            ActivityTimeoutAttr {
+                schedule_to_close_ms: Some(60_000),
+                start_to_close_ms: Some(30_000),
+                ..Default::default()
+            },
+        );
+        let act1_in = h.put_cas(make_big_payloads("turn1-act1-in"));
+        let seq_a1 = h.push_step(2, FusedStepKind::ActivityScheduled, 1, 1, &[], Some(act1_in), wft1_start);
+        h.sticky_after_turn.insert((0, seq_a1), "sticky-q-1".to_string());
+        h.step_cmd_meta.insert(
+            (0, seq_a1),
+            StepCmdMeta {
+                user_metadata: Some(UserMetadata {
+                    summary: Some(Payloads::from_single_bytes(b"\"act1\"".to_vec()).payloads.remove(0)),
+                    details: None,
+                }),
+                event_group_markers: Vec::new(),
+            },
+        );
+        h.wft_sdk_metadata.insert(
+            (0, seq_a1),
+            WorkflowTaskCompletedMetadata {
+                sdk_name: "temporal-rust".to_string(),
+                sdk_version: "1.0.0".to_string(),
+                ..Default::default()
+            },
+        );
+        h.timer_custom_ids.insert((0, 101), "timer-custom-101".to_string());
+        h.push_step(
+            2,
+            FusedStepKind::TimerStarted,
+            101,
+            STEP_AUX_SAME_TURN_CONT | 5_000,
+            &5_000u64.to_le_bytes(),
+            None,
+            wft1_start,
+        );
+        h.activity_attempts.insert(
+            (0, 1),
+            ActivityAttemptMeta {
+                started_identity: "act-worker-1".to_string(),
+                ..Default::default()
+            },
+        );
+        let act1_out = h.put_cas(make_big_payloads("turn2-act1-out"));
+        let ts_a1 = h.now_ms + 25;
+        h.push_step(2, FusedStepKind::ActivityCompleted, 1, 1, &[], Some(act1_out), ts_a1);
+        let (f2, i2, _, prev2, _) = h.verify_turn(2);
+        assert!(prev2 > 0);
+        assert_eq!(f2, 3);
+        assert_eq!(i2, 2, "turn 2 must skip WorkflowStarted CAS blob!");
+
+        // Turn 2 commands -> Turn 3 trigger:
+        // Marker (>2 KiB CAS) + Schedule Activity 2 (>2 KiB CAS), Signal 1 arrives (>2 KiB CAS), Activity 2 fails after retry (>2 KiB CAS Failure).
+        let wft2_start = h.now_ms + 10;
+        let marker_t = h.put_cas(
+            RecordMarkerCommandAttributes {
+                marker_name: "side-effect-1".to_string(),
+                details: HashMap::from([(
+                    "data".to_string(),
+                    Payloads::from_single_bytes(vec![b'M'; 2400]),
+                )]),
+                ..Default::default()
+            }
+            .encode_to_vec(),
+        );
+        h.push_step(3, FusedStepKind::MarkerRecorded, 0, 1, &[], Some(marker_t), wft2_start);
+        h.activity_names.insert((0, 2), "FlakyCall".to_string());
+        let act2_in = h.put_cas(make_big_payloads("turn2-act2-in"));
+        h.push_step(
+            3,
+            FusedStepKind::ActivityScheduled,
+            2,
+            STEP_AUX_SAME_TURN_CONT | 1,
+            &[],
+            Some(act2_in),
+            wft2_start,
+        );
+        h.signal_names.insert(1, "user_feedback".to_string());
+        h.signal_headers.insert(1, Header::default());
+        h.signal_origins.insert(
+            1,
+            SignalOrigin {
+                request_id: "sig-req-1".to_string(),
+                external_workflow_execution: None,
+            },
+        );
+        let sig1_t = h.put_cas(make_big_payloads("turn3-sig1"));
+        h.push_step(3, FusedStepKind::WorkflowSignaled, 1, 1, &[], Some(sig1_t), 0);
+        h.activity_attempts.insert(
+            (0, 2),
+            ActivityAttemptMeta {
+                started_identity: "act-worker-retry".to_string(),
+                retry_last_failure: Some(Failure {
+                    message: "attempt 1 transient".to_string(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        );
+        let fail2_t = h.put_cas(
+            Failure {
+                message: format!("fatal:{}", "F".repeat(2400)),
+                source: "RustSDK".to_string(),
+                ..Default::default()
+            }
+            .encode_to_vec(),
+        );
+        let ts_a2 = h.now_ms + 20;
+        h.push_step(3, FusedStepKind::ActivityFailed, 2, 2, &[], Some(fail2_t), ts_a2);
+        let (f3, i3, _, _, _) = h.verify_turn(3);
+        assert_eq!(f3, 7);
+        assert_eq!(i3, 4);
+
+        // Turn 3 commands -> Turn 4 trigger:
+        // UpsertSearchAttributes (>2 KiB CAS) + CancelTimer(101) + StartTimer(102) -> TimerFired(102).
+        let wft3_start = h.now_ms + 10;
+        let sa_t = h.put_cas(
+            UpsertWorkflowSearchAttributesCommandAttributes {
+                search_attributes: Some(SearchAttributes {
+                    indexed_fields: HashMap::from([(
+                        "Summary".to_string(),
+                        Payloads::from_single_bytes(vec![b'S'; 2400]).payloads.remove(0),
+                    )]),
+                }),
+            }
+            .encode_to_vec(),
+        );
+        h.push_step(4, FusedStepKind::UpsertSearchAttributes, 0, 1, &[], Some(sa_t), wft3_start);
+        h.push_step(4, FusedStepKind::TimerCanceled, 101, STEP_AUX_SAME_TURN_CONT, &[], None, wft3_start);
+        h.timer_custom_ids.insert((0, 102), "timer-custom-102".to_string());
+        h.push_step(
+            4,
+            FusedStepKind::TimerStarted,
+            102,
+            STEP_AUX_SAME_TURN_CONT | 1_000,
+            &1_000u64.to_le_bytes(),
+            None,
+            wft3_start,
+        );
+        h.push_step(4, FusedStepKind::TimerFired, 102, 0, &[], None, 0);
+        let (f4, i4, _, _, _) = h.verify_turn(4);
+        assert_eq!(f4, 8);
+        assert_eq!(i4, 1);
+
+        // Turn 4 commands -> Turn 5 trigger:
+        // Update 1 Accepted (>2 KiB CAS) + Schedule Activity 3 (>2 KiB CAS) -> Activity 3 TimedOut (with heartbeat).
+        let wft4_start = h.now_ms + 10;
+        let upd1_acc_t = h.put_cas(
+            WorkflowExecutionUpdateAcceptedEventAttributes {
+                protocol_instance_id: "upd-1".to_string(),
+                accepted_request_message_id: "upd-msg-1".to_string(),
+                accepted_request_sequencing_event_id: 0,
+                accepted_request: Some(UpdateRequest {
+                    meta: Some(UpdateMeta {
+                        update_id: "upd-1".to_string(),
+                        identity: "upd-client".to_string(),
+                    }),
+                    input: Some(UpdateInput {
+                        header: None,
+                        name: "set_state".to_string(),
+                        args: Some(Payloads::from_single_bytes(vec![b'U'; 2400])),
+                    }),
+                    ..Default::default()
+                }),
+            }
+            .encode_to_vec(),
+        );
+        h.push_step(5, FusedStepKind::WorkflowUpdateAccepted, 1, 1, &[], Some(upd1_acc_t), wft4_start);
+        h.activity_names.insert((0, 3), "SlowActivity".to_string());
+        let act3_in = h.put_cas(make_big_payloads("turn4-act3-in"));
+        h.push_step(
+            5,
+            FusedStepKind::ActivityScheduled,
+            3,
+            STEP_AUX_SAME_TURN_CONT | 1,
+            &[],
+            Some(act3_in),
+            wft4_start,
+        );
+        h.activity_heartbeat_details.insert((0, 3), Payloads::from_single_bytes(b"\"hb-50%\"".to_vec()));
+        let mut to_bytes = Vec::with_capacity(9);
+        to_bytes.extend_from_slice(&TIMEOUT_TYPE_START_TO_CLOSE.to_le_bytes());
+        to_bytes.extend_from_slice(&RETRY_STATE_TIMEOUT.to_le_bytes());
+        to_bytes.push(0);
+        let ts_a3 = h.now_ms + 15;
+        h.push_step(
+            5,
+            FusedStepKind::ActivityTimedOut,
+            3,
+            STEP_AUX_ACT_WAS_STARTED | 2,
+            &to_bytes,
+            None,
+            ts_a3,
+        );
+        let (f5, i5, _, _, _) = h.verify_turn(5);
+        assert_eq!(f5, 10);
+        assert_eq!(i5, 2);
+
+        // Turn 5 commands -> Turn 6 trigger:
+        // Update 1 Completed (>2 KiB CAS) + Child 1 Initiated (>2 KiB CAS) + Child 2 Initiated (>2 KiB CAS, NO ChildStarted -> tests lazy child_wf_init_steps!)
+        // + CancelExternal 1 Initiated (>2 KiB CAS, completed in Turn 7 -> tests lazy cancel_ext_init_steps!)
+        // Trigger: Child 1 Started + Child 1 Completed (>2 KiB CAS).
+        let wft5_start = h.now_ms + 10;
+        let upd1_comp_t = h.put_cas(
+            WorkflowExecutionUpdateCompletedEventAttributes {
+                meta: Some(UpdateMeta {
+                    update_id: "upd-1".to_string(),
+                    identity: "upd-client".to_string(),
+                }),
+                accepted_event_id: 0,
+                outcome: Some(UpdateOutcome::from_success(Some(
+                    Payloads::from_single_bytes(vec![b'R'; 2400]),
+                ))),
+            }
+            .encode_to_vec(),
+        );
+        h.push_step(6, FusedStepKind::WorkflowUpdateCompleted, 1, 1, &[], Some(upd1_comp_t), wft5_start);
+        let child1_init_t = h.put_cas(
+            StartChildWorkflowExecutionCommandAttributes {
+                namespace: "default".to_string(),
+                workflow_id: "child-wf-1".to_string(),
+                workflow_type: Some(WorkflowType {
+                    name: "ChildWf".to_string(),
+                }),
+                input: Some(Payloads::from_single_bytes(vec![b'C'; 2400])),
+                ..Default::default()
+            }
+            .encode_to_vec(),
+        );
+        h.push_step(
+            6,
+            FusedStepKind::ChildWorkflowInitiated,
+            1,
+            STEP_AUX_SAME_TURN_CONT,
+            &[],
+            Some(child1_init_t),
+            wft5_start,
+        );
+        let child2_init_t = h.put_cas(
+            StartChildWorkflowExecutionCommandAttributes {
+                namespace: "default".to_string(),
+                workflow_id: "child-wf-2-lazy".to_string(),
+                workflow_type: Some(WorkflowType {
+                    name: "LazyChildWf".to_string(),
+                }),
+                input: Some(Payloads::from_single_bytes(vec![b'L'; 2400])),
+                ..Default::default()
+            }
+            .encode_to_vec(),
+        );
+        h.push_step(
+            6,
+            FusedStepKind::ChildWorkflowInitiated,
+            2,
+            STEP_AUX_SAME_TURN_CONT,
+            &[],
+            Some(child2_init_t),
+            wft5_start,
+        );
+        let cancel_ext_t = h.put_cas(
+            RequestCancelExternalWorkflowExecutionCommandAttributes {
+                namespace: "default".to_string(),
+                workflow_id: "ext-target-wf".to_string(),
+                run_id: String::new(),
+                control: "K".repeat(2400),
+                child_workflow_only: false,
+                reason: "cleanup".to_string(),
+            }
+            .encode_to_vec(),
+        );
+        h.push_step(
+            6,
+            FusedStepKind::CancelExternalInitiated,
+            1,
+            STEP_AUX_SAME_TURN_CONT,
+            &[],
+            Some(cancel_ext_t),
+            wft5_start,
+        );
+        let child1_st_raw = ChildWorkflowExecutionStartedEventAttributes {
+            namespace: "default".to_string(),
+            workflow_execution: Some(WorkflowExecution {
+                workflow_id: "child-wf-1".to_string(),
+                run_id: "child-run-1".to_string(),
+            }),
+            workflow_type: Some(WorkflowType {
+                name: "ChildWf".to_string(),
+            }),
+            ..Default::default()
+        }
+        .encode_to_vec();
+        h.push_step(6, FusedStepKind::ChildWorkflowStarted, 1, 0, &child1_st_raw, None, 0);
+        let child1_comp_t = h.put_cas(
+            ChildWorkflowExecutionCompletedEventAttributes {
+                result: Some(Payloads::from_single_bytes(vec![b'D'; 2400])),
+                namespace: "default".to_string(),
+                workflow_execution: Some(WorkflowExecution {
+                    workflow_id: "child-wf-1".to_string(),
+                    run_id: "child-run-1".to_string(),
+                }),
+                workflow_type: Some(WorkflowType {
+                    name: "ChildWf".to_string(),
+                }),
+                ..Default::default()
+            }
+            .encode_to_vec(),
+        );
+        h.push_step(6, FusedStepKind::ChildWorkflowCompleted, 1, 0, &[], Some(child1_comp_t), 0);
+        let (f6, i6, _, _, _) = h.verify_turn(6);
+        assert_eq!(f6, 15);
+        assert_eq!(i6, 5);
+
+        // Turn 6 commands -> Turn 7 trigger:
+        // Empty WFT turn followed by Child 2 Completed (synthesizing ChildStarted from lazy child_wf_init_steps!)
+        // AND ExternalWorkflowCancelRequested (resolving target from lazy cancel_ext_init_steps!).
+        let wft6_start = h.now_ms + 10;
+        h.push_step(7, FusedStepKind::WorkflowTaskEmpty, 0, 0, &[], None, wft6_start);
+        let child2_comp_t = h.put_cas(
+            ChildWorkflowExecutionCompletedEventAttributes {
+                result: Some(Payloads::from_single_bytes(vec![b'Z'; 2400])),
+                namespace: "default".to_string(),
+                workflow_execution: None,
+                workflow_type: None,
+                ..Default::default()
+            }
+            .encode_to_vec(),
+        );
+        h.push_step(7, FusedStepKind::ChildWorkflowCompleted, 2, 0, &[], Some(child2_comp_t), 0);
+        let ext_cancel_done_raw = ExternalWorkflowExecutionCancelRequestedEventAttributes {
+            initiated_event_id: 0,
+            namespace: "default".to_string(),
+            workflow_execution: Some(WorkflowExecution {
+                workflow_id: "ext-target-wf".to_string(),
+                run_id: "should-be-overridden-by-init".to_string(),
+            }),
+            ..Default::default()
+        }
+        .encode_to_vec();
+        h.push_step(
+            7,
+            FusedStepKind::ExternalWorkflowCancelRequested,
+            1,
+            0,
+            &ext_cancel_done_raw,
+            None,
+            0,
+        );
+        let (f7, i7, _, _, _) = h.verify_turn(7);
+        assert_eq!(f7, 16);
+        assert_eq!(
+            i7, 3,
+            "turn 7 reads only child2_comp + lazy child2_init + lazy cancel_ext_init"
+        );
+
+        // Turn 7 commands -> Turn 8 trigger:
+        // Recorded WFT failure before Turn 7 completion + Schedule Activity 4 (>2 KiB CAS) + ActivityCancelRequested -> ActivityCanceled (>2 KiB CAS) + Signal 2 (>2 KiB CAS).
+        let wft7_start = h.now_ms + 10;
+        let seq_before_act4 = h.step_seq;
+        h.recorded_wft_failures.insert(
+            (0, seq_before_act4),
+            vec![RecordedWftFailure {
+                cause: 1,
+                failure: Some(Failure {
+                    message: "transient wft panic".to_string(),
+                    ..Default::default()
+                }),
+                identity: "sticky-worker-1".to_string(),
+                binary_checksum: "build-v1".to_string(),
+                worker_version: None,
+                scheduled_at_ms: h.now_ms + 1,
+                started_at_ms: h.now_ms + 2,
+                failed_at_ms: h.now_ms + 3,
+                timeout_type: 0,
+                retry: WftRetry::Ordinary,
+                closed_seq: seq_before_act4,
+            }],
+        );
+        h.activity_names.insert((0, 4), "CancelableAct".to_string());
+        let act4_in = h.put_cas(make_big_payloads("turn7-act4-in"));
+        h.push_step(8, FusedStepKind::ActivityScheduled, 4, 1, &[], Some(act4_in), wft7_start);
+        h.push_step(
+            8,
+            FusedStepKind::ActivityCancelRequested,
+            4,
+            STEP_AUX_SAME_TURN_CONT,
+            &[],
+            None,
+            wft7_start,
+        );
+        let act4_cancel_t = h.put_cas(make_big_payloads("turn8-act4-canceled"));
+        let ts_a4 = h.now_ms + 12;
+        h.push_step(
+            8,
+            FusedStepKind::ActivityCanceled,
+            4,
+            STEP_AUX_ACT_WAS_STARTED | 1,
+            &[],
+            Some(act4_cancel_t),
+            ts_a4,
+        );
+        h.signal_names.insert(2, "checkpoint_sig".to_string());
+        let sig2_t = h.put_cas(make_big_payloads("turn8-sig2"));
+        h.push_step(8, FusedStepKind::WorkflowSignaled, 2, 1, &[], Some(sig2_t), 0);
+        let (f8, i8, _, _, _) = h.verify_turn(8);
+        assert_eq!(f8, 19);
+        assert_eq!(i8, 3);
+
+        // Turn 8 commands -> Turn 9 trigger:
+        // Parallel Activities 5 & 6 (>2 KiB CAS each) + ModifyWorkflowProperties (>2 KiB CAS memo) -> Both activities complete (>2 KiB CAS each).
+        let wft8_start = h.now_ms + 10;
+        h.activity_names.insert((0, 5), "ParallelA".to_string());
+        h.activity_names.insert((0, 6), "ParallelB".to_string());
+        let act5_in = h.put_cas(make_big_payloads("turn8-act5-in"));
+        let act6_in = h.put_cas(make_big_payloads("turn8-act6-in"));
+        let mut mod_props_raw = FLUX_MOD_PROPS_V1_PREFIX.to_vec();
+        mod_props_raw.extend_from_slice(
+            &Memo {
+                fields: HashMap::from([(
+                    "note".to_string(),
+                    Payloads::from_single_bytes(vec![b'P'; 2400]).payloads.remove(0),
+                )]),
+            }
+            .encode_to_vec(),
+        );
+        let mod_props_t = h.put_cas(mod_props_raw);
+        h.push_step(9, FusedStepKind::ActivityScheduled, 5, 1, &[], Some(act5_in), wft8_start);
+        h.push_step(
+            9,
+            FusedStepKind::ActivityScheduled,
+            6,
+            STEP_AUX_SAME_TURN_CONT | 1,
+            &[],
+            Some(act6_in),
+            wft8_start,
+        );
+        h.push_step(
+            9,
+            FusedStepKind::UpsertSearchAttributes,
+            0,
+            STEP_AUX_SAME_TURN_CONT,
+            &[],
+            Some(mod_props_t),
+            wft8_start,
+        );
+        let act5_out = h.put_cas(make_big_payloads("turn9-act5-out"));
+        let act6_out = h.put_cas(make_big_payloads("turn9-act6-out"));
+        let ts_a5 = h.now_ms + 10;
+        h.push_step(9, FusedStepKind::ActivityCompleted, 5, 1, &[], Some(act5_out), ts_a5);
+        let ts_a6 = h.now_ms + 12;
+        h.push_step(9, FusedStepKind::ActivityCompleted, 6, 1, &[], Some(act6_out), ts_a6);
+        let (f9, i9, _, _, _) = h.verify_turn(9);
+        assert_eq!(f9, 24);
+        assert_eq!(i9, 5);
+
+        // Turn 9 commands -> Turn 10 trigger:
+        // Schedule Activity 7 (>2 KiB CAS input) -> Activity 7 completes (>2 KiB CAS result).
+        let wft9_start = h.now_ms + 10;
+        h.activity_names.insert((0, 7), "FinalStepAct".to_string());
+        let act7_in = h.put_cas(make_big_payloads("turn9-act7-in"));
+        h.push_step(10, FusedStepKind::ActivityScheduled, 7, 1, &[], Some(act7_in), wft9_start);
+        let act7_out = h.put_cas(make_big_payloads("turn10-act7-out"));
+        let ts_a7 = h.now_ms + 15;
+        h.push_step(10, FusedStepKind::ActivityCompleted, 7, 1, &[], Some(act7_out), ts_a7);
+        let (full_reads_t10, inc_reads_t10, inc_tickets_t10, prev10, started10) = h.verify_turn(10);
+        assert!(started10 > prev10 && prev10 > 0);
+        assert_eq!(
+            full_reads_t10, 26,
+            "full synthesis on turn 10 must read all 26 CAS blobs across turns 1..=10"
+        );
+        assert_eq!(
+            inc_reads_t10, 2,
+            "incremental sticky synthesis on turn 10 must read ONLY turn 10's 2 new CAS blobs (act7_in + act7_out) and ZERO blobs from turns 1..=9!"
+        );
+        assert_eq!(inc_tickets_t10, vec![act7_in, act7_out]);
+        for old_turn in 1..=9 {
+            for old_ticket in &h.turn_cas_tickets[old_turn] {
+                assert!(
+                    !inc_tickets_t10.contains(old_ticket),
+                    "turn 10 incremental synthesis MUST NOT read CAS blob from turn {old_turn}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_build_leased_wft_response_sticky_incremental_cache_hit_cold_miss_and_stale_hint() {
+        use flux_core::ShardConfig;
+        use flux_io::SimDriver;
+
+        let dir = ScopedTestDir::new("sticky_incremental_wft_resp");
+        let mut driver = SimDriver::new(42);
+        let cfg = ShardConfig {
+            shard_id: 0,
+            max_hot_executions: 64,
+            max_dag_chunks: 128,
+            max_hot_steps: 256,
+            arena_bytes: 4 * 1024 * 1024,
+            ..ShardConfig::default()
+        };
+        let mut core = ShardCore::boot(&mut driver, &dir.0, cfg, 1_000).unwrap();
+        let mut meta_map: HashMap<u128, WorkflowMeta> = HashMap::new();
+        let mut query_state = ShardQueryState::default();
+        let mut buffered_ops: HashMap<ExecutionKey, VecDeque<BufferedExternalOp>> = HashMap::new();
+        let mut lr = HashMap::new();
+        let mut rr = HashMap::new();
+        let mut meta_journal =
+            MetaJournal::open_and_replay(&dir.0, 0, 0, &mut meta_map, &mut lr, &mut rr).unwrap();
+
+        let root_exec_id = 0xCAFE_BABE_0001u128;
+        let key = ExecutionKey {
+            namespace_id: 1,
+            root_exec_id,
+            branch_id: 0,
+        };
+        let mut wm = WorkflowMeta::new_base(
+            "default".to_string(),
+            "wf-sticky-e2e".to_string(),
+            "StickyWf".to_string(),
+            "sticky-tq".to_string(),
+            "req-1".to_string(),
+            format_run_id_for_root(root_exec_id, 0),
+            String::new(),
+            None,
+            0,
+            1_000,
+        );
+        wm.activity_names.insert((0, 1), "Act1".to_string());
+        wm.activity_names.insert((0, 2), "Act2".to_string());
+        wm.activity_names.insert((0, 3), "Act3".to_string());
+        meta_map.insert(root_exec_id, wm);
+
+        let make_cas_payload = |tag: &str| -> Vec<u8> {
+            Payloads::from_single_bytes(format!("{tag}:{}", "Z".repeat(3000)).into_bytes())
+                .encode_to_vec()
+        };
+
+        // Start workflow with >3 KiB CAS input.
+        core.start_workflow(
+            &mut driver,
+            1,
+            root_exec_id,
+            1,
+            &make_cas_payload("start"),
+            1_000,
+        )
+        .unwrap();
+        core.flush_staged_and_emit_replication(&mut driver, None)
+            .unwrap();
+        let _ = core.drain_wal_in_flight(&mut driver);
+
+        // Turn 1: non-sticky poll populates `last_wft_started_event_id`.
+        let task1 = core.lease_workflow_task_eager(key, 10_000, 1_100).unwrap();
+        let resp1 = build_leased_wft_response(
+            task1,
+            &mut core,
+            &mut driver,
+            &mut meta_map,
+            &mut query_state,
+            &mut buffered_ops,
+            &mut meta_journal,
+            "default",
+            false,
+            1_100,
+        )
+        .unwrap();
+        assert_eq!(resp1.previous_started_event_id, 0);
+        assert_eq!(resp1.started_event_id, 3);
+        assert_eq!(
+            meta_map[&root_exec_id].last_wft_started_event_id.get(&0),
+            Some(&3)
+        );
+
+        let advance_one_activity_turn = |act_id: u32, ts: u64, core: &mut ShardCore, driver: &mut SimDriver| {
+            core.complete_turn_schedule_activity(
+                driver,
+                key,
+                act_id,
+                1,
+                &make_cas_payload(&format!("act-{act_id}-in")),
+                30_000,
+                ts,
+            )
+            .unwrap();
+            core.flush_staged_and_emit_replication(driver, None).unwrap();
+            let _ = core.drain_wal_in_flight(driver);
+            let act_task = core
+                .poll_activity_task(ts + 10)
+                .expect("activity task must be ready to lease");
+            assert_eq!(act_task.activity_id, act_id);
+            core.complete_activity_task(
+                driver,
+                key,
+                act_id,
+                &make_cas_payload(&format!("act-{act_id}-out")),
+                ts + 50,
+            )
+            .unwrap();
+            core.flush_staged_and_emit_replication(driver, None).unwrap();
+            let _ = core.drain_wal_in_flight(driver);
+        };
+
+        // Helper to compare sticky `build_leased_wft_response` against a non-sticky baseline.
+        let assert_sticky_matches_full = |resp_sticky: &PollWorkflowTaskQueueResponse,
+                                          core: &mut ShardCore,
+                                          driver: &mut SimDriver,
+                                          meta_map: &HashMap<u128, WorkflowMeta>| {
+            let slot_snap = core.get_execution(&key).unwrap().clone();
+            let m = meta_map.get(&root_exec_id).unwrap();
+            let run_id = format_run_id_for_root(root_exec_id, 0);
+            let mut rl = make_run_links(Some(m));
+            rl.pending_wft_attempt = 1;
+            let (full_h, full_prev, full_started) = synthesize_temporal_history_full(
+                &core.dag,
+                &slot_snap,
+                &run_id,
+                rl,
+                &m.workflow_type_name,
+                &m.task_queue_name,
+                &m.activity_names,
+                &m.activity_custom_ids,
+                &m.signal_names,
+                &m.activity_policies,
+                &m.activity_timeouts,
+                None,
+                HistoryTailMode::WorkerPoll,
+                |ticket| {
+                    let mut b = vec![0u8; ticket.byte_len as usize];
+                    core.cas
+                        .get_blob_into(driver, &mut core.pool, ticket, &mut b)
+                        .ok()
+                        .map(|()| b)
+                },
+            );
+            let expected_tail: Vec<HistoryEvent> = full_h
+                .events
+                .into_iter()
+                .filter(|e| e.event_id > full_prev)
+                .collect();
+            assert_eq!(resp_sticky.previous_started_event_id, full_prev);
+            assert_eq!(resp_sticky.started_event_id, full_started);
+            assert_eq!(
+                resp_sticky.history.as_ref().unwrap().events,
+                expected_tail
+            );
+        };
+
+        // Turn 2: Sticky poll — single-pass cache hit (`last_wft_started_event_id == Some(3)`).
+        advance_one_activity_turn(1, 1_200, &mut core, &mut driver);
+        let task2 = core.lease_workflow_task_eager(key, 10_000, 1_300).unwrap();
+        let resp2 = build_leased_wft_response(
+            task2,
+            &mut core,
+            &mut driver,
+            &mut meta_map,
+            &mut query_state,
+            &mut buffered_ops,
+            &mut meta_journal,
+            "default",
+            true,
+            1_300,
+        )
+        .unwrap();
+        assert_sticky_matches_full(&resp2, &mut core, &mut driver, &meta_map);
+        assert_eq!(
+            meta_map[&root_exec_id].last_wft_started_event_id.get(&0),
+            Some(&resp2.started_event_id)
+        );
+
+        // Turn 3: Sticky poll after clearing cache (simulating post-restart cold path).
+        advance_one_activity_turn(2, 1_400, &mut core, &mut driver);
+        meta_map
+            .get_mut(&root_exec_id)
+            .unwrap()
+            .last_wft_started_event_id
+            .clear();
+        let task3 = core.lease_workflow_task_eager(key, 10_000, 1_500).unwrap();
+        let resp3 = build_leased_wft_response(
+            task3,
+            &mut core,
+            &mut driver,
+            &mut meta_map,
+            &mut query_state,
+            &mut buffered_ops,
+            &mut meta_journal,
+            "default",
+            true,
+            1_500,
+        )
+        .unwrap();
+        assert_sticky_matches_full(&resp3, &mut core, &mut driver, &meta_map);
+        assert_eq!(
+            meta_map[&root_exec_id].last_wft_started_event_id.get(&0),
+            Some(&resp3.started_event_id)
+        );
+
+        // Turn 4: Sticky poll with stale too-high hint (simulating reset/divergence safety fallback).
+        advance_one_activity_turn(3, 1_600, &mut core, &mut driver);
+        meta_map
+            .get_mut(&root_exec_id)
+            .unwrap()
+            .last_wft_started_event_id
+            .insert(0, 999_999);
+        let task4 = core.lease_workflow_task_eager(key, 10_000, 1_700).unwrap();
+        let resp4 = build_leased_wft_response(
+            task4,
+            &mut core,
+            &mut driver,
+            &mut meta_map,
+            &mut query_state,
+            &mut buffered_ops,
+            &mut meta_journal,
+            "default",
+            true,
+            1_700,
+        )
+        .unwrap();
+        assert_sticky_matches_full(&resp4, &mut core, &mut driver, &meta_map);
+        assert_eq!(
+            meta_map[&root_exec_id].last_wft_started_event_id.get(&0),
+            Some(&resp4.started_event_id)
+        );
+    }
 
     mod schedule_parity_tests;
 

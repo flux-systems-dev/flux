@@ -1062,7 +1062,7 @@ impl CronSpec {
             .filter(|s| !s.is_empty())
             .or(inline_tz)
             .unwrap_or("UTC");
-        let tz = TimeZone::get(tz_name)
+        let tz = crate::schedule_spec::lookup_iana_timezone(tz_name)
             .map_err(|_| format!("invalid IANA timezone '{tz_name}'"))?;
 
         if expr.to_ascii_lowercase().starts_with("@every ") {
@@ -3528,7 +3528,7 @@ impl ScheduleEngine {
             default_timezone()
         };
         // Always validate IANA timezone even on interval schedules if provided.
-        let _ = TimeZone::get(&timezone)
+        let _ = crate::schedule_spec::lookup_iana_timezone(&timezone)
             .map_err(|_| format!("invalid IANA timezone '{timezone}'"))?;
 
         let (spec_expr, interval_ms) = match spec_kind {

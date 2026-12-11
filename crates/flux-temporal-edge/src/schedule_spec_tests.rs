@@ -68,7 +68,7 @@ fn nominal_sequence(spec: &ScheduleSpec, start_ms: i64, count: usize) -> Vec<i64
 
 #[test]
 fn calendar_matches_only_when_every_field_matches() {
-    let pacific = TimeZone::get("US/Pacific").unwrap();
+    let pacific = lookup_iana_timezone("US/Pacific").unwrap();
 
     // The default calendar is midnight, once a day.
     let cc = calendar(CalendarSpec::default(), TimeZone::UTC);
@@ -249,7 +249,7 @@ fn durations_parse_as_in_go_with_a_day_unit() {
 
 #[test]
 fn next_walks_seconds_minutes_hours_and_days() {
-    let pacific = TimeZone::get("US/Pacific").unwrap();
+    let pacific = lookup_iana_timezone("US/Pacific").unwrap();
     let cc = calendar(
         CalendarSpec {
             second: "55".into(),
@@ -274,7 +274,7 @@ fn next_walks_seconds_minutes_hours_and_days() {
 
 #[test]
 fn a_skipped_wall_clock_time_resolves_one_hour_earlier_as_in_go() {
-    let pacific = TimeZone::get("US/Pacific").unwrap();
+    let pacific = lookup_iana_timezone("US/Pacific").unwrap();
     assert_eq!(
         go_date(&pacific, 2022, 3, 13, 2, 33, 33),
         go_date(&pacific, 2022, 3, 13, 1, 33, 33)
@@ -302,7 +302,7 @@ fn check_cron_sequence(cron: &str, start: i64, expected: &[i64]) {
 
 #[test]
 fn daylight_saving_skips_a_missing_time_and_repeats_a_doubled_one() {
-    let pacific = TimeZone::get("US/Pacific").unwrap();
+    let pacific = lookup_iana_timezone("US/Pacific").unwrap();
 
     // Spring forward: 13 March 2022 has no 02:33:33.
     check_cron_sequence(
@@ -340,7 +340,7 @@ fn daylight_saving_skips_a_missing_time_and_repeats_a_doubled_one() {
 
 #[test]
 fn starting_in_a_repeated_hour_does_not_leak_into_the_result() {
-    let london = TimeZone::get("Europe/London").unwrap();
+    let london = lookup_iana_timezone("Europe/London").unwrap();
     let cc = calendar(
         CalendarSpec {
             second: "0".into(),

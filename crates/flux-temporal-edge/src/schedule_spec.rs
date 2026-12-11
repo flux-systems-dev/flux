@@ -707,6 +707,15 @@ pub fn compile_request_spec(spec: &ScheduleSpec) -> Result<CompiledSpec, String>
     CompiledSpec::new(spec).map_err(|e| format!("Invalid schedule spec: {e}"))
 }
 
+/// Resolve an IANA timezone name, falling back to `jiff`'s bundled tzdb so legacy
+/// aliases like `US/Pacific` work even on Ubuntu/Debian hosts without `tzdata-legacy`.
+pub(crate) fn lookup_iana_timezone(name: &str) -> Result<TimeZone, jiff::Error> {
+    static BUNDLED_TZDB: std::sync::OnceLock<jiff::tz::TimeZoneDatabase> =
+        std::sync::OnceLock::new();
+    TimeZone::get(name)
+        .or_else(|_| BUNDLED_TZDB.get_or_init(jiff::tz::TimeZoneDatabase::bundled).get(name))
+}
+
 /// `time.LoadLocation`, for the names a schedule may carry.
 fn load_timezone(name: &str) -> Result<TimeZone, String> {
     // "Local" is the server's zone in Go; a Flux node runs in UTC.
@@ -716,7 +725,7 @@ fn load_timezone(name: &str) -> Result<TimeZone, String> {
     if name.contains("..") || name.starts_with('/') || name.contains('\\') {
         return Err("time: invalid location name".into());
     }
-    TimeZone::get(name).map_err(|_| format!("unknown time zone {name}"))
+    lookup_iana_timezone(name).map_err(|_| format!("unknown time zone {name}"))
 }
 
 /// Calls `f` for every value of `ranges` that lies in `lo..=hi`. The ranges of an exclude

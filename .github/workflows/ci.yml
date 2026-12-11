@@ -64,7 +64,7 @@ jobs:
 
   macos-workspace:
     name: Build & Test (macOS)
-    runs-on: macos-15-intel
+    runs-on: macos-latest
     timeout-minutes: 30
     steps:
       - name: Checkout repository
@@ -82,7 +82,7 @@ jobs:
       - name: Cache Cargo registry and build artifacts
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          key: macos-x64
+          key: macos-arm64
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Build workspace on macOS (DarwinDriver)

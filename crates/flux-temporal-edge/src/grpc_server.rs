@@ -7352,6 +7352,43 @@ fn archive_closed_history_to_cas_or_meta<D: IoDriver>(
     }
 }
 
+fn try_load_archived_branch_history<D: IoDriver>(
+    core: &mut ShardCore,
+    driver: &mut D,
+    meta: Option<&WorkflowMeta>,
+    branch_id: u32,
+) -> Result<Option<History>, String> {
+    let Some(href) = meta.and_then(|m| m.archived_history_blobs.get(&branch_id)) else {
+        return Ok(None);
+    };
+    let decoded_opt = match href {
+        ArchivedHistoryRef::InlineCompressed {
+            compressed_body, ..
+        } => {
+            let body = ArchivedHistoryRef::decompress_body(compressed_body);
+            History::decode(body.as_slice()).ok()
+        }
+        ArchivedHistoryRef::Cas(ticket) => {
+            if !core.cas.contains_ticket(ticket) {
+                return Ok(None);
+            }
+            let mut buf = vec![0u8; ticket.byte_len as usize];
+            match core.cas.get_blob_into(driver, &mut core.pool, ticket, &mut buf) {
+                Ok(()) => {
+                    let (_, body) = unpack_archived_inline_tickets_and_body(&buf);
+                    History::decode(body).ok()
+                }
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+    };
+    let Some(mut h) = decoded_opt else {
+        return Ok(None);
+    };
+    resolve_archived_cas_refs_in_history(core, driver, &mut h, false, None)?;
+    Ok(Some(h))
+}
+
 fn load_or_synthesize_archived_history<D: IoDriver>(
     core: &mut ShardCore,
     driver: &mut D,
@@ -10674,42 +10711,87 @@ fn handle_ui_shard_inspect_on_core<D: IoDriver>(
                 .or_else(|| core.peek_cold_slot(driver, &key));
 
             let history = if let Some(slot_snap) = live_slot_opt {
-                let empty_names = HashMap::new();
-                let empty_custom_ids = HashMap::new();
-                let empty_sigs = HashMap::new();
-                let empty_policies = HashMap::new();
-                let empty_timeouts = HashMap::new();
-                let eff_memo = meta.and_then(|m| m.effective_memo(key.branch_id));
-                let eff_sa = meta.and_then(|m| m.effective_search_attributes(key.branch_id));
-                let mut run_links = make_run_links(meta);
-                run_links.memo = eff_memo.as_ref();
-                run_links.search_attributes = eff_sa.as_ref();
-                let (h, _, _) = synthesize_temporal_history_full(
-                    &core.dag,
-                    &slot_snap,
-                    &eff_run_id,
-                    run_links,
-                    wf_type,
-                    tq_name,
-                    meta.map(|m| &m.activity_names).unwrap_or(&empty_names),
-                    meta.map(|m| &m.activity_custom_ids)
-                        .unwrap_or(&empty_custom_ids),
-                    meta.map(|m| &m.signal_names).unwrap_or(&empty_sigs),
-                    meta.map(|m| &m.activity_policies)
-                        .unwrap_or(&empty_policies),
-                    meta.map(|m| &m.activity_timeouts)
-                        .unwrap_or(&empty_timeouts),
-                    None,
-                    HistoryTailMode::ExternalRead,
-                    |ticket| {
-                        let mut b = vec![0u8; ticket.byte_len as usize];
-                        core.cas
-                            .get_blob_into(driver, &mut core.pool, ticket, &mut b)
-                            .ok()
-                            .map(|()| b)
-                    },
-                );
-                h
+                if slot_snap.status.is_terminal() {
+                    if let Ok(Some(archived_h)) =
+                        try_load_archived_branch_history(core, driver, meta, key.branch_id)
+                    {
+                        archived_h
+                    } else {
+                        let empty_names = HashMap::new();
+                        let empty_custom_ids = HashMap::new();
+                        let empty_sigs = HashMap::new();
+                        let empty_policies = HashMap::new();
+                        let empty_timeouts = HashMap::new();
+                        let eff_memo = meta.and_then(|m| m.effective_memo(key.branch_id));
+                        let eff_sa = meta.and_then(|m| m.effective_search_attributes(key.branch_id));
+                        let mut run_links = make_run_links(meta);
+                        run_links.memo = eff_memo.as_ref();
+                        run_links.search_attributes = eff_sa.as_ref();
+                        let (h, _, _) = synthesize_temporal_history_full(
+                            &core.dag,
+                            &slot_snap,
+                            &eff_run_id,
+                            run_links,
+                            wf_type,
+                            tq_name,
+                            meta.map(|m| &m.activity_names).unwrap_or(&empty_names),
+                            meta.map(|m| &m.activity_custom_ids)
+                                .unwrap_or(&empty_custom_ids),
+                            meta.map(|m| &m.signal_names).unwrap_or(&empty_sigs),
+                            meta.map(|m| &m.activity_policies)
+                                .unwrap_or(&empty_policies),
+                            meta.map(|m| &m.activity_timeouts)
+                                .unwrap_or(&empty_timeouts),
+                            None,
+                            HistoryTailMode::ExternalRead,
+                            |ticket| {
+                                let mut b = vec![0u8; ticket.byte_len as usize];
+                                core.cas
+                                    .get_blob_into(driver, &mut core.pool, ticket, &mut b)
+                                    .ok()
+                                    .map(|()| b)
+                            },
+                        );
+                        h
+                    }
+                } else {
+                    let empty_names = HashMap::new();
+                    let empty_custom_ids = HashMap::new();
+                    let empty_sigs = HashMap::new();
+                    let empty_policies = HashMap::new();
+                    let empty_timeouts = HashMap::new();
+                    let eff_memo = meta.and_then(|m| m.effective_memo(key.branch_id));
+                    let eff_sa = meta.and_then(|m| m.effective_search_attributes(key.branch_id));
+                    let mut run_links = make_run_links(meta);
+                    run_links.memo = eff_memo.as_ref();
+                    run_links.search_attributes = eff_sa.as_ref();
+                    let (h, _, _) = synthesize_temporal_history_full(
+                        &core.dag,
+                        &slot_snap,
+                        &eff_run_id,
+                        run_links,
+                        wf_type,
+                        tq_name,
+                        meta.map(|m| &m.activity_names).unwrap_or(&empty_names),
+                        meta.map(|m| &m.activity_custom_ids)
+                            .unwrap_or(&empty_custom_ids),
+                        meta.map(|m| &m.signal_names).unwrap_or(&empty_sigs),
+                        meta.map(|m| &m.activity_policies)
+                            .unwrap_or(&empty_policies),
+                        meta.map(|m| &m.activity_timeouts)
+                            .unwrap_or(&empty_timeouts),
+                        None,
+                        HistoryTailMode::ExternalRead,
+                        |ticket| {
+                            let mut b = vec![0u8; ticket.byte_len as usize];
+                            core.cas
+                                .get_blob_into(driver, &mut core.pool, ticket, &mut b)
+                                .ok()
+                                .map(|()| b)
+                        },
+                    );
+                    h
+                }
             } else if let Some(arch) = core.get_archived_terminal(&key).copied() {
                 load_or_synthesize_archived_history(
                     core,
@@ -23636,33 +23718,58 @@ impl ShardEdgeHandle {
 
                 let _ = core.drain_wal_in_flight(driver);
                 let mut cas_read_err: Option<String> = None;
-                let (mut history, _, last_wft_started_id) = synthesize_temporal_history_full(
-                    &core.dag,
-                    &slot_snap,
-                    &effective_run_id,
-                    run_links,
-                    &wf_type,
-                    &tq_name,
-                    act_names,
-                    act_custom_ids,
-                    sig_names,
-                    act_policies,
-                    act_timeouts,
-                    None,
-                    HistoryTailMode::ReadOnlyQuery,
-                    |ticket| {
-                        let mut b = vec![0u8; ticket.byte_len as usize];
-                        match core.cas.get_blob_into(driver, &mut core.pool, ticket, &mut b) {
-                            Ok(()) => Some(b),
-                            Err(e) => {
-                                if cas_read_err.is_none() {
-                                    cas_read_err = Some(e.to_string());
-                                }
-                                None
-                            }
+                let archived_query_hist = if slot_snap.status.is_terminal() {
+                    match try_load_archived_branch_history(core, driver, meta, key.branch_id) {
+                        Ok(opt) => opt,
+                        Err(e) => {
+                            cas_read_err = Some(e);
+                            None
                         }
-                    },
-                );
+                    }
+                } else {
+                    None
+                };
+                let (mut history, last_wft_started_id) = if let Some(archived_h) = archived_query_hist {
+                    let last_wft_id = archived_h
+                        .events
+                        .iter()
+                        .rev()
+                        .find(|e| e.event_type == EVENT_TYPE_WORKFLOW_TASK_STARTED)
+                        .map(|e| e.event_id)
+                        .unwrap_or(0);
+                    (archived_h, last_wft_id)
+                } else if cas_read_err.is_none() {
+                    let (h, _, last_wft_id) = synthesize_temporal_history_full(
+                        &core.dag,
+                        &slot_snap,
+                        &effective_run_id,
+                        run_links,
+                        &wf_type,
+                        &tq_name,
+                        act_names,
+                        act_custom_ids,
+                        sig_names,
+                        act_policies,
+                        act_timeouts,
+                        None,
+                        HistoryTailMode::ReadOnlyQuery,
+                        |ticket| {
+                            let mut b = vec![0u8; ticket.byte_len as usize];
+                            match core.cas.get_blob_into(driver, &mut core.pool, ticket, &mut b) {
+                                Ok(()) => Some(b),
+                                Err(e) => {
+                                    if cas_read_err.is_none() {
+                                        cas_read_err = Some(e.to_string());
+                                    }
+                                    None
+                                }
+                            }
+                        },
+                    );
+                    (h, last_wft_id)
+                } else {
+                    (History::default(), 0)
+                };
                 if let Some(err_msg) = cas_read_err {
                     let _ = reply.send(Err(Status::data_loss(format!(
                         "CAS blob verification failed during query: {err_msg}"
@@ -43127,6 +43234,252 @@ mod track_b_hardening_tests {
         assert_eq!(
             meta_map[&root_exec_id].last_wft_started_event_id.get(&0),
             Some(&resp4.started_event_id)
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_query_completed_workflow_uses_archived_history_preserving_signal_names_and_sdk_metadata()
+    {
+        let tdir = ScopedTestDir::new("query-completed-archived-history");
+        let sim = SimDriver::new(4242);
+        let handle =
+            ShardEdgeHandle::spawn_pinned_shard(0, sim, tdir.0.clone(), ShardConfig::default())
+                .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let svc = TemporalWorkflowServiceServer::from_shards_with_addr(
+            vec![handle.clone()],
+            format!("http://{addr}"),
+        );
+        tokio::spawn(async move {
+            let _ = Server::builder()
+                .add_service(svc)
+                .serve_with_incoming(TcpListenerStream::new(listener))
+                .await;
+        });
+
+        let mut cli = FluxTemporalClient::connect(format!("http://{addr}"))
+            .await
+            .unwrap();
+        let start = cli
+            .start_workflow(StartWorkflowExecutionRequest {
+                namespace: "default".to_string(),
+                workflow_id: "wf-query-completed-archived".to_string(),
+                workflow_type: Some(WorkflowType {
+                    name: "SignalQueryWorkflow".to_string(),
+                }),
+                task_queue: Some(TaskQueue {
+                    name: "tq-query-completed".to_string(),
+                    kind: TASK_QUEUE_KIND_NORMAL,
+                    ..Default::default()
+                }),
+                request_id: "req-query-completed-1".to_string(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        // Turn 1: worker accepts initial WFT with SDK metadata and parks waiting for signals.
+        let wft1 = cli
+            .poll_workflow_task(PollWorkflowTaskQueueRequest {
+                namespace: "default".to_string(),
+                task_queue: Some(TaskQueue {
+                    name: "tq-query-completed".to_string(),
+                    kind: TASK_QUEUE_KIND_NORMAL,
+                    ..Default::default()
+                }),
+                identity: "java-worker-1".to_string(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        cli.respond_workflow_task_completed(RespondWorkflowTaskCompletedRequest {
+            task_token: wft1.task_token,
+            namespace: "default".to_string(),
+            identity: "java-worker-1".to_string(),
+            commands: vec![],
+            sdk_metadata: Some(WorkflowTaskCompletedMetadata {
+                sdk_name: "temporal-java".to_string(),
+                sdk_version: "1.42.0".to_string(),
+                lang_used_flags: vec![1, 2],
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        // Deliver two named signals before completing the workflow.
+        for (sig_name, req_id) in [("increment", "sig-1"), ("finish", "sig-2")] {
+            cli.signal_workflow_execution(SignalWorkflowExecutionRequest {
+                namespace: "default".to_string(),
+                workflow_execution: Some(WorkflowExecution {
+                    workflow_id: "wf-query-completed-archived".to_string(),
+                    run_id: start.run_id.clone(),
+                }),
+                signal_name: sig_name.to_string(),
+                input: Some(Payloads {
+                    payloads: vec![Payload {
+                        data: sig_name.as_bytes().to_vec(),
+                        ..Default::default()
+                    }],
+                }),
+                identity: "client-1".to_string(),
+                request_id: req_id.to_string(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        }
+
+        // Turn 2: worker completes the workflow (triggering archive + strip_for_closed_branch).
+        let wft2 = cli
+            .poll_workflow_task(PollWorkflowTaskQueueRequest {
+                namespace: "default".to_string(),
+                task_queue: Some(TaskQueue {
+                    name: "tq-query-completed".to_string(),
+                    kind: TASK_QUEUE_KIND_NORMAL,
+                    ..Default::default()
+                }),
+                identity: "java-worker-1".to_string(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        cli.respond_workflow_task_completed(RespondWorkflowTaskCompletedRequest {
+            task_token: wft2.task_token,
+            namespace: "default".to_string(),
+            identity: "java-worker-1".to_string(),
+            commands: vec![Command {
+                command_type: COMMAND_TYPE_COMPLETE_WORKFLOW_EXECUTION,
+                attributes: Some(
+                    command::Attributes::CompleteWorkflowExecutionCommandAttributes(
+                        CompleteWorkflowExecutionCommandAttributes {
+                            result: Some(Payloads {
+                                payloads: vec![Payload {
+                                    data: b"\"ok\"".to_vec(),
+                                    ..Default::default()
+                                }],
+                            }),
+                        },
+                    ),
+                ),
+                ..Default::default()
+            }],
+            sdk_metadata: Some(WorkflowTaskCompletedMetadata {
+                sdk_name: "temporal-java".to_string(),
+                sdk_version: "1.42.0".to_string(),
+                lang_used_flags: vec![3],
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        // Issue a cold-replay QueryWorkflow on the COMPLETED workflow.
+        let mut q_cli = cli.clone();
+        let q_run_id = start.run_id.clone();
+        let q_fut = tokio::spawn(async move {
+            q_cli
+                .query_workflow(QueryWorkflowRequest {
+                    namespace: "default".to_string(),
+                    execution: Some(WorkflowExecution {
+                        workflow_id: "wf-query-completed-archived".to_string(),
+                        run_id: q_run_id,
+                    }),
+                    query: Some(WorkflowQuery {
+                        query_type: "state".to_string(),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                })
+                .await
+        });
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let q_poll = cli
+            .poll_workflow_task(PollWorkflowTaskQueueRequest {
+                namespace: "default".to_string(),
+                task_queue: Some(TaskQueue {
+                    name: "tq-query-completed".to_string(),
+                    kind: TASK_QUEUE_KIND_NORMAL,
+                    ..Default::default()
+                }),
+                identity: "java-worker-1".to_string(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(q_poll.query.as_ref().unwrap().query_type, "state");
+        assert_eq!(q_poll.started_event_id, 0);
+        let events = q_poll.history.as_ref().expect("query history").events.clone();
+        let expected_last_wft_started = events
+            .iter()
+            .rev()
+            .find(|e| e.event_type == EVENT_TYPE_WORKFLOW_TASK_STARTED)
+            .map(|e| e.event_id)
+            .expect("WorkflowTaskStarted event in archived query history");
+        assert_eq!(q_poll.previous_started_event_id, expected_last_wft_started);
+        assert_eq!(
+            events.last().map(|e| e.event_type),
+            Some(EVENT_TYPE_WORKFLOW_EXECUTION_COMPLETED)
+        );
+
+        let signal_names: Vec<String> = events
+            .iter()
+            .filter_map(|e| match e.attributes.as_ref() {
+                Some(history_event::Attributes::WorkflowExecutionSignaledEventAttributes(a)) => {
+                    Some(a.signal_name.clone())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            signal_names,
+            vec!["increment".to_string(), "finish".to_string()],
+            "cold query on completed workflow must preserve exact signal names from archived history"
+        );
+
+        let sdk_flags: Vec<Vec<u32>> = events
+            .iter()
+            .filter_map(|e| match e.attributes.as_ref() {
+                Some(history_event::Attributes::WorkflowTaskCompletedEventAttributes(a)) => {
+                    a.sdk_metadata.as_ref().map(|m| m.lang_used_flags.clone())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            sdk_flags,
+            vec![vec![1, 2], vec![3]],
+            "cold query on completed workflow must preserve WFT sdk_metadata from archived history"
+        );
+
+        let _: RespondQueryTaskCompletedResponse = cli
+            .call_unary(
+                "/temporal.api.workflowservice.v1.WorkflowService/RespondQueryTaskCompleted",
+                RespondQueryTaskCompletedRequest {
+                    task_token: q_poll.task_token,
+                    completed_type: QUERY_RESULT_TYPE_ANSWERED,
+                    query_result: Some(Payloads {
+                        payloads: vec![Payload {
+                            data: b"\"done:1\"".to_vec(),
+                            ..Default::default()
+                        }],
+                    }),
+                    namespace: "default".to_string(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        let q_resp = q_fut.await.unwrap().unwrap();
+        assert_eq!(
+            q_resp.query_result.unwrap().payloads[0].data,
+            b"\"done:1\"".to_vec()
         );
     }
 

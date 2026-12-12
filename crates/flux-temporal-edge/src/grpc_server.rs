@@ -36,7 +36,7 @@ use flux_core::{
     WAL_REC_SIGNAL_EXTERNAL_INITIATED, WAL_REC_WORKFLOW_UPDATE_ACCEPTED,
     WAL_REC_WORKFLOW_UPDATE_COMPLETED,
 };
-use flux_io::{pin_current_thread_to_core, IoDriver};
+use flux_io::{pin_current_thread_to_core, DurabilityMode, IoDriver};
 use flux_wal::CasTicket;
 use std::collections::BTreeMap;
 use prost::Message;
@@ -1000,6 +1000,7 @@ enum ShardRpcCommand {
         req: SignalWithStartWorkflowExecutionRequest,
         reply: oneshot::Sender<Result<SignalWithStartWorkflowExecutionResponse, Status>>,
     },
+    #[allow(dead_code)]
     ListShardWorkflows {
         namespace: String,
         query: String,
@@ -2179,6 +2180,10 @@ struct ShardQueryState {
     earliest_wft_backoff_ms: u64,
     pending_close_policies: VecDeque<PendingClosePolicy>,
     visibility: Option<crate::visibility::VisibilityEngine>,
+    visibility_index: Arc<RwLock<crate::shard_visibility::ShardVisibilityIndex>>,
+    dirty_index_keys: Vec<ExecutionKey>,
+    pending_index_keys: Vec<(u64, ExecutionKey)>,
+    index_needs_full_rebuild: bool,
     sticky_cache: Option<StickyTqCache>,
     sticky_poller_last_seen_ms: HashMap<(String, String), u64>,
     sticky_wft_ready_since_ms: HashMap<(u128, u32), (u64, bool)>,
@@ -2210,6 +2215,12 @@ impl Default for ShardQueryState {
             earliest_wft_backoff_ms: u64::MAX,
             pending_close_policies: VecDeque::new(),
             visibility: None,
+            visibility_index: Arc::new(RwLock::new(
+                crate::shard_visibility::ShardVisibilityIndex::new(),
+            )),
+            dirty_index_keys: Vec::with_capacity(64),
+            pending_index_keys: Vec::new(),
+            index_needs_full_rebuild: false,
             sticky_cache: None,
             sticky_poller_last_seen_ms: HashMap::new(),
             sticky_wft_ready_since_ms: HashMap::new(),
@@ -3003,6 +3014,8 @@ struct MetaJournal {
     schedules: MetaScheduleState,
     schedules_dirty_for_follower: bool,
     unsynced_writes: bool,
+    /// Matches the shard's log driver, so a commit pays the same barrier for both files.
+    durability: DurabilityMode,
     write_failed: bool,
     unwritten: VecDeque<(Vec<u8>, bool)>,
     unwritten_bytes: usize,
@@ -4063,6 +4076,7 @@ impl MetaJournal {
             schedules: MetaScheduleState::default(),
             schedules_dirty_for_follower: false,
             unsynced_writes: false,
+            durability: DurabilityMode::StrictFua,
             write_failed: false,
             unwritten: VecDeque::new(),
             unwritten_bytes: 0,
@@ -4070,6 +4084,41 @@ impl MetaJournal {
             resync: None,
             rolled_back_meta: HashMap::new(),
         }
+    }
+
+    /// Opens the journal a shard commits through. It takes the durability of the shard's log
+    /// driver: a reply waits for both files, so a stronger barrier on this one would buy nothing
+    /// the log does not also promise. A journal that cannot be opened is an error only if the
+    /// file exists; a shard with no file yet runs on an in-memory journal.
+    fn open_for_shard<D: IoDriver>(
+        driver: &D,
+        data_dir: &std::path::Path,
+        shard_id: u32,
+        replica_id: u8,
+        meta_map: &mut HashMap<u128, WorkflowMeta>,
+        latest_root_by_wf: &mut HashMap<(String, String), (u128, u32)>,
+        run_id_to_root: &mut HashMap<String, (u128, u32)>,
+    ) -> std::io::Result<Self> {
+        let mut journal = match Self::open_and_replay(
+            data_dir,
+            shard_id,
+            replica_id,
+            meta_map,
+            latest_root_by_wf,
+            run_id_to_root,
+        ) {
+            Ok(journal) => journal,
+            Err(e)
+                if data_dir
+                    .join(format!("shard_{shard_id}_r{replica_id}.flux.meta"))
+                    .exists() =>
+            {
+                return Err(e);
+            }
+            Err(_) => Self::empty(),
+        };
+        journal.durability = driver.durability();
+        Ok(journal)
     }
 
     fn open_and_replay(
@@ -4178,6 +4227,7 @@ impl MetaJournal {
             schedules,
             schedules_dirty_for_follower: sched_upd,
             unsynced_writes: false,
+            durability: DurabilityMode::StrictFua,
             write_failed: false,
             unwritten: VecDeque::new(),
             unwritten_bytes: 0,
@@ -4243,8 +4293,8 @@ impl MetaJournal {
         if !self.unsynced_writes {
             return Ok(());
         }
-        if let Some(ref mut f) = self.file {
-            f.sync_data()?;
+        if let Some(ref f) = self.file {
+            self.durability.sync_file(f)?;
         }
         self.unsynced_writes = false;
         Ok(())
@@ -5233,6 +5283,7 @@ impl MetaJournal {
             schedules: MetaScheduleState::default(),
             schedules_dirty_for_follower: false,
             unsynced_writes: false,
+            durability: self.durability,
             write_failed: false,
             unwritten: VecDeque::new(),
             unwritten_bytes: 0,
@@ -8632,6 +8683,7 @@ struct PriorityShardSender {
 struct PriorityShardReceiver {
     state: Arc<(std::sync::Mutex<PriorityShardInner>, std::sync::Condvar)>,
     queued_repl_frames: Arc<AtomicUsize>,
+    #[allow(dead_code)]
     repl_space_notify: Arc<Notify>,
 }
 
@@ -8859,6 +8911,7 @@ pub struct ShardEdgeHandle {
     leader_quorum_ok: Arc<AtomicBool>,
     leader_addr: Arc<RwLock<Option<String>>>,
     schedule_engine_slot: Arc<RwLock<Option<crate::schedules::ScheduleEngine>>>,
+    visibility_index: Arc<RwLock<crate::shard_visibility::ShardVisibilityIndex>>,
 }
 
 fn map_status_str_for_ui(status: ExecutionStatus, is_cold: bool) -> &'static str {
@@ -9206,6 +9259,301 @@ fn snapshot_all_shard_vis_items<D: IoDriver>(
     out
 }
 
+fn build_vis_batch_op_for_key<D: IoDriver>(
+    key: ExecutionKey,
+    core: &mut ShardCore,
+    driver: &mut D,
+    meta_map: &HashMap<u128, WorkflowMeta>,
+    max_vis_lsn: Option<u64>,
+    pending_out: &mut Vec<(u64, ExecutionKey)>,
+) -> Option<crate::shard_visibility::VisBatchOp> {
+    use crate::shard_visibility::{VisBatchOp, VisBucketKey};
+    let raw_key = (key.root_exec_id, key.branch_id);
+    let meta = meta_map.get(&key.root_exec_id);
+    if meta.is_some_and(|m| m.workflow_id.starts_with(STANDALONE_ACT_WF_PREFIX)) {
+        return Some(VisBatchOp::Remove { key: raw_key });
+    }
+    if let Some(slot) = core.get_execution(&key).cloned() {
+        if slot.status == ExecutionStatus::Pruned {
+            return Some(VisBatchOp::Remove { key: raw_key });
+        }
+        if let Some(max_lsn) = max_vis_lsn {
+            if slot.created_lsn > max_lsn {
+                pending_out.push((slot.created_lsn, key));
+                return Some(VisBatchOp::Remove { key: raw_key });
+            }
+        }
+        let bucket = match meta {
+            Some(m) => VisBucketKey::Named(m.namespace.clone()),
+            None => VisBucketKey::Unattributed(slot.key.namespace_id),
+        };
+        let (info, sort_ms) = build_workflow_execution_info_from_hot(&slot, core, meta);
+        let wf_id = info
+            .execution
+            .as_ref()
+            .map(|e| e.workflow_id.clone())
+            .unwrap_or_default();
+        let status = info.status;
+        return Some(VisBatchOp::Upsert {
+            bucket,
+            key: raw_key,
+            sort_ms,
+            wf_id,
+            status,
+            info: Arc::new(info),
+        });
+    }
+    if let Some(cslot) = core.peek_cold_slot(driver, &key) {
+        if cslot.status == ExecutionStatus::Pruned {
+            return Some(VisBatchOp::Remove { key: raw_key });
+        }
+        if let Some(max_lsn) = max_vis_lsn {
+            if cslot.created_lsn > max_lsn {
+                pending_out.push((cslot.created_lsn, key));
+                return Some(VisBatchOp::Remove { key: raw_key });
+            }
+        }
+        let bucket = match meta {
+            Some(m) => VisBucketKey::Named(m.namespace.clone()),
+            None => VisBucketKey::Unattributed(cslot.key.namespace_id),
+        };
+        let (info, sort_ms) = build_workflow_execution_info_from_hot(&cslot, core, meta);
+        let wf_id = info
+            .execution
+            .as_ref()
+            .map(|e| e.workflow_id.clone())
+            .unwrap_or_default();
+        let status = info.status;
+        return Some(VisBatchOp::Upsert {
+            bucket,
+            key: raw_key,
+            sort_ms,
+            wf_id,
+            status,
+            info: Arc::new(info),
+        });
+    }
+    if let Some(arch) = core.get_archived_terminal(&key).copied() {
+        let bucket = match meta {
+            Some(m) => VisBucketKey::Named(m.namespace.clone()),
+            None => VisBucketKey::Unattributed(arch.key.namespace_id),
+        };
+        let (info, sort_ms) = build_workflow_execution_info_from_archived(&arch, meta);
+        let wf_id = info
+            .execution
+            .as_ref()
+            .map(|e| e.workflow_id.clone())
+            .unwrap_or_default();
+        let status = info.status;
+        return Some(VisBatchOp::Upsert {
+            bucket,
+            key: raw_key,
+            sort_ms,
+            wf_id,
+            status,
+            info: Arc::new(info),
+        });
+    }
+    Some(VisBatchOp::Remove { key: raw_key })
+}
+
+/// Seeds `ShardVisibilityIndex` from all hot, cold, and archived-terminal slots outside the
+/// write lock, then swaps it in atomically. Matches `ListShardWorkflows` semantics bit-for-bit.
+fn rebuild_shard_visibility_index<D: IoDriver>(
+    core: &mut ShardCore,
+    driver: &mut D,
+    meta_map: &HashMap<u128, WorkflowMeta>,
+    query_state: &mut ShardQueryState,
+) {
+    use crate::shard_visibility::{ShardVisibilityIndex, VisBucketKey};
+    let max_vis_lsn = if core.quorum.cluster_size() > 1 {
+        Some(core.quorum.committed_lsn().unwrap_or(0))
+    } else {
+        None
+    };
+    let mut fresh = ShardVisibilityIndex::new();
+    let mut seen_keys: HashSet<(u128, u32)> = HashSet::new();
+    let mut pending: Vec<(u64, ExecutionKey)> = Vec::new();
+
+    core.for_each_hot_slot(|slot| {
+        if slot.status == ExecutionStatus::Pruned {
+            return;
+        }
+        let meta = meta_map.get(&slot.key.root_exec_id);
+        if meta.is_some_and(|m| m.workflow_id.starts_with(STANDALONE_ACT_WF_PREFIX)) {
+            return;
+        }
+        let raw_key = (slot.key.root_exec_id, slot.key.branch_id);
+        seen_keys.insert(raw_key);
+        if let Some(max_lsn) = max_vis_lsn {
+            if slot.created_lsn > max_lsn {
+                pending.push((slot.created_lsn, slot.key));
+                return;
+            }
+        }
+        let bucket = match meta {
+            Some(m) => VisBucketKey::Named(m.namespace.clone()),
+            None => VisBucketKey::Unattributed(slot.key.namespace_id),
+        };
+        let (info, sort_ms) = build_workflow_execution_info_from_hot(slot, core, meta);
+        let wf_id = info
+            .execution
+            .as_ref()
+            .map(|e| e.workflow_id.clone())
+            .unwrap_or_default();
+        let status = info.status;
+        fresh.upsert_entry(bucket, raw_key, sort_ms, wf_id, status, Arc::new(info));
+    });
+
+    let mut cold_slots: Vec<flux_core::ExecutionSlot> = Vec::new();
+    core.for_each_cold_slot(driver, |cs| {
+        if cs.status != ExecutionStatus::Pruned {
+            cold_slots.push(cs.clone());
+        }
+    });
+    for slot in &cold_slots {
+        let raw_key = (slot.key.root_exec_id, slot.key.branch_id);
+        if seen_keys.contains(&raw_key) {
+            continue;
+        }
+        let meta = meta_map.get(&slot.key.root_exec_id);
+        if meta.is_some_and(|m| m.workflow_id.starts_with(STANDALONE_ACT_WF_PREFIX)) {
+            continue;
+        }
+        seen_keys.insert(raw_key);
+        if let Some(max_lsn) = max_vis_lsn {
+            if slot.created_lsn > max_lsn {
+                pending.push((slot.created_lsn, slot.key));
+                continue;
+            }
+        }
+        let bucket = match meta {
+            Some(m) => VisBucketKey::Named(m.namespace.clone()),
+            None => VisBucketKey::Unattributed(slot.key.namespace_id),
+        };
+        let (info, sort_ms) = build_workflow_execution_info_from_hot(slot, core, meta);
+        let wf_id = info
+            .execution
+            .as_ref()
+            .map(|e| e.workflow_id.clone())
+            .unwrap_or_default();
+        let status = info.status;
+        fresh.upsert_entry(bucket, raw_key, sort_ms, wf_id, status, Arc::new(info));
+    }
+
+    core.for_each_archived_terminal(|arch| {
+        let raw_key = (arch.key.root_exec_id, arch.key.branch_id);
+        if seen_keys.contains(&raw_key) {
+            return;
+        }
+        let meta = meta_map.get(&arch.key.root_exec_id);
+        if meta.is_some_and(|m| m.workflow_id.starts_with(STANDALONE_ACT_WF_PREFIX)) {
+            return;
+        }
+        let bucket = match meta {
+            Some(m) => VisBucketKey::Named(m.namespace.clone()),
+            None => VisBucketKey::Unattributed(arch.key.namespace_id),
+        };
+        let (info, sort_ms) = build_workflow_execution_info_from_archived(arch, meta);
+        let wf_id = info
+            .execution
+            .as_ref()
+            .map(|e| e.workflow_id.clone())
+            .unwrap_or_default();
+        let status = info.status;
+        fresh.upsert_entry(bucket, raw_key, sort_ms, wf_id, status, Arc::new(info));
+    });
+
+    if let Ok(mut guard) = query_state.visibility_index.write() {
+        *guard = fresh;
+    }
+    query_state.dirty_index_keys.clear();
+    query_state.pending_index_keys = pending;
+    query_state.index_needs_full_rebuild = false;
+}
+
+/// Flushes dirty & newly-committed pending visibility keys into `ShardVisibilityIndex` in
+/// ONE brief write lock. Builds all `WorkflowExecutionInfo` snapshots OUTSIDE the lock.
+#[inline]
+fn sync_shard_visibility_index<D: IoDriver>(
+    core: &mut ShardCore,
+    driver: &mut D,
+    meta_map: &HashMap<u128, WorkflowMeta>,
+    query_state: &mut ShardQueryState,
+) {
+    if query_state.index_needs_full_rebuild {
+        rebuild_shard_visibility_index(core, driver, meta_map, query_state);
+        return;
+    }
+    let max_vis_lsn = if core.quorum.cluster_size() > 1 {
+        Some(core.quorum.committed_lsn().unwrap_or(0))
+    } else {
+        None
+    };
+    let has_ready_pending = !query_state.pending_index_keys.is_empty()
+        && match max_vis_lsn {
+            None => true,
+            Some(cap) => query_state
+                .pending_index_keys
+                .iter()
+                .any(|&(min_lsn, _)| min_lsn <= cap),
+        };
+    if query_state.dirty_index_keys.is_empty() && !has_ready_pending {
+        return;
+    }
+
+    let mut keys: Vec<ExecutionKey> = std::mem::take(&mut query_state.dirty_index_keys);
+    if has_ready_pending {
+        let mut still_pending = Vec::new();
+        for (min_lsn, k) in std::mem::take(&mut query_state.pending_index_keys) {
+            if max_vis_lsn.is_none_or(|cap| min_lsn <= cap) {
+                keys.push(k);
+            } else {
+                still_pending.push((min_lsn, k));
+            }
+        }
+        query_state.pending_index_keys = still_pending;
+    }
+
+    let mut seen: HashSet<(u128, u32)> = HashSet::with_capacity(keys.len());
+    let mut ops = Vec::with_capacity(keys.len());
+    for key in keys {
+        if !seen.insert((key.root_exec_id, key.branch_id)) {
+            continue;
+        }
+        if let Some(op) = build_vis_batch_op_for_key(
+            key,
+            core,
+            driver,
+            meta_map,
+            max_vis_lsn,
+            &mut query_state.pending_index_keys,
+        ) {
+            ops.push(op);
+        }
+    }
+    if !ops.is_empty() {
+        if let Ok(mut guard) = query_state.visibility_index.write() {
+            guard.apply_batch(ops);
+        }
+    }
+}
+
+/// Syncs `ShardVisibilityIndex` right before an immediate (already-committed) RPC reply so
+/// callers always observe read-your-own-writes; zero-cost no-op when parked for batch commit.
+#[inline]
+fn sync_shard_visibility_if_committed<D: IoDriver>(
+    core: &mut ShardCore,
+    driver: &mut D,
+    meta_map: &HashMap<u128, WorkflowMeta>,
+    query_state: &mut ShardQueryState,
+    required_lsn: u64,
+) {
+    if core.quorum.committed_lsn().is_some_and(|c| c >= required_lsn) {
+        sync_shard_visibility_index(core, driver, meta_map, query_state);
+    }
+}
+
 fn flush_dirty_visibility_keys<D: IoDriver>(
     shard_id: u32,
     core: &mut ShardCore,
@@ -9439,6 +9787,31 @@ fn extract_vis_hint(cmd: &ShardRpcCommand, now_ms: u64) -> Option<VisHookHint> {
                 run_id: ex.run_id.clone(),
             })
         }
+        ShardRpcCommand::DeliverParentClosePolicy {
+            namespace,
+            workflow_id,
+            ..
+        } => Some(VisHookHint::ByWf {
+            namespace: namespace.clone(),
+            workflow_id: workflow_id.clone(),
+            run_id: String::new(),
+            include_all_branches: true,
+        }),
+        ShardRpcCommand::MutatePendingActivity {
+            namespace,
+            workflow_id,
+            run_id,
+            ..
+        } => Some(VisHookHint::ByWf {
+            namespace: namespace.clone(),
+            workflow_id: workflow_id.clone(),
+            run_id: run_id.clone(),
+            include_all_branches: false,
+        }),
+        ShardRpcCommand::WakeWorkflowForPendingUpdate { key }
+        | ShardRpcCommand::RollbackPolledActivity { key, .. } => {
+            Some(VisHookHint::ByKey { key: *key })
+        }
         ShardRpcCommand::WallClockTick => Some(VisHookHint::Tick { tick_ms: now_ms }),
         _ => None,
     }
@@ -9455,6 +9828,7 @@ fn apply_vis_hint(
     notify_act: bool,
     notify_done: bool,
 ) {
+    let has_sql_vis = query_state.visibility.is_some();
     match hint {
         VisHookHint::ByWf {
             namespace,
@@ -9471,34 +9845,48 @@ fn apply_vis_hint(
                 latest_root_by_wf,
                 run_id_to_root,
             );
-            query_state.dirty_vis_keys.push(key);
+            query_state.dirty_index_keys.push(key);
+            if has_sql_vis {
+                query_state.dirty_vis_keys.push(key);
+            }
             if include_all_branches {
                 let total_b = meta_map
                     .get(&key.root_exec_id)
                     .map(|m| m.next_branch_id)
                     .unwrap_or(1);
                 for bid in 0..total_b {
-                    query_state.dirty_vis_keys.push(ExecutionKey {
+                    let bkey = ExecutionKey {
                         namespace_id: key.namespace_id,
                         root_exec_id: key.root_exec_id,
                         branch_id: bid,
-                    });
+                    };
+                    query_state.dirty_index_keys.push(bkey);
+                    if has_sql_vis {
+                        query_state.dirty_vis_keys.push(bkey);
+                    }
                 }
             }
         }
         VisHookHint::ByKey { key } => {
-            query_state.dirty_vis_keys.push(key);
+            query_state.dirty_index_keys.push(key);
+            if has_sql_vis {
+                query_state.dirty_vis_keys.push(key);
+            }
             // If `ContinueAsNew` created a successor run on the same `(ns, wf_id)`, mark the new head too!
             if let Some(m) = meta_map.get(&key.root_exec_id) {
                 if let Some(&(latest_root, _)) =
                     latest_root_by_wf.get(&(m.namespace.clone(), m.workflow_id.clone()))
                 {
                     if latest_root != key.root_exec_id {
-                        query_state.dirty_vis_keys.push(ExecutionKey {
+                        let new_head = ExecutionKey {
                             namespace_id: key.namespace_id,
                             root_exec_id: latest_root,
                             branch_id: 0,
-                        });
+                        };
+                        query_state.dirty_index_keys.push(new_head);
+                        if has_sql_vis {
+                            query_state.dirty_vis_keys.push(new_head);
+                        }
                     }
                 }
             }
@@ -9508,7 +9896,10 @@ fn apply_vis_hint(
             child_namespace,
             child_workflow_id,
         } => {
-            query_state.dirty_vis_keys.push(parent_key);
+            query_state.dirty_index_keys.push(parent_key);
+            if has_sql_vis {
+                query_state.dirty_vis_keys.push(parent_key);
+            }
             let ckey = resolve_exec_key_live(
                 &child_namespace,
                 &child_workflow_id,
@@ -9518,7 +9909,10 @@ fn apply_vis_hint(
                 latest_root_by_wf,
                 run_id_to_root,
             );
-            query_state.dirty_vis_keys.push(ckey);
+            query_state.dirty_index_keys.push(ckey);
+            if has_sql_vis {
+                query_state.dirty_vis_keys.push(ckey);
+            }
         }
         VisHookHint::Prune {
             namespace,
@@ -9532,7 +9926,10 @@ fn apply_vis_hint(
                     latest_root_by_wf,
                     run_id_to_root,
                 );
-                query_state.dirty_vis_keys.push(key);
+                query_state.dirty_index_keys.push(key);
+                if has_sql_vis {
+                    query_state.dirty_vis_keys.push(key);
+                }
             }
         }
         VisHookHint::Delete {
@@ -9540,6 +9937,16 @@ fn apply_vis_hint(
             workflow_id,
             run_id,
         } => {
+            let key = resolve_exec_key_live(
+                &namespace,
+                &workflow_id,
+                &run_id,
+                core,
+                meta_map,
+                latest_root_by_wf,
+                run_id_to_root,
+            );
+            query_state.dirty_index_keys.push(key);
             if let Some(ref vis) = query_state.visibility {
                 let ns_norm = normalize_ns(&namespace);
                 vis.record_delete(ns_norm, workflow_id, run_id);
@@ -9549,7 +9956,10 @@ fn apply_vis_hint(
             if notify_wf || notify_act || notify_done {
                 core.for_each_hot_slot(|s| {
                     if s.last_active_ms >= tick_ms {
-                        query_state.dirty_vis_keys.push(s.key);
+                        query_state.dirty_index_keys.push(s.key);
+                        if has_sql_vis {
+                            query_state.dirty_vis_keys.push(s.key);
+                        }
                     }
                 });
             }
@@ -11713,6 +12123,12 @@ impl ShardEdgeHandle {
         Ok(resp.data)
     }
 
+    pub(crate) fn visibility_index(
+        &self,
+    ) -> &Arc<RwLock<crate::shard_visibility::ShardVisibilityIndex>> {
+        &self.visibility_index
+    }
+
     pub(crate) fn attach_cluster_notifiers(&self, wf: Arc<Notify>, act: Arc<Notify>) {
         if let Ok(mut g) = self.cluster_wf_notify.write() {
             *g = Some(wf);
@@ -11738,6 +12154,10 @@ impl ShardEdgeHandle {
         let cluster_act_notify: Arc<RwLock<Option<Arc<Notify>>>> = Arc::new(RwLock::new(None));
         let schedule_engine_slot: Arc<RwLock<Option<crate::schedules::ScheduleEngine>>> =
             Arc::new(RwLock::new(None));
+        let visibility_index = Arc::new(RwLock::new(
+            crate::shard_visibility::ShardVisibilityIndex::new(),
+        ));
+        let visibility_index_clone = Arc::clone(&visibility_index);
 
         let wf_notify_weak = Arc::downgrade(&workflow_ready_notify);
         let wf_notify_weak_clock = Arc::downgrade(&workflow_ready_notify);
@@ -11815,11 +12235,11 @@ impl ShardEdgeHandle {
                     queued_repl_frames: self_tx_init.queued_repl_frames_handle(),
                     leader_quorum_ok: Arc::clone(&leader_quorum_ok_clone),
                     last_quorum_contact_ms: boot_now,
+                    visibility_index: visibility_index_clone,
                     ..Default::default()
                 };
-                let meta_file_path =
-                    data_dir.join(format!("shard_{}_r{}.flux.meta", cfg.shard_id, cfg.replica_id));
-                let mut meta_journal = match MetaJournal::open_and_replay(
+                let mut meta_journal = match MetaJournal::open_for_shard(
+                    &driver,
                     &data_dir,
                     cfg.shard_id,
                     cfg.replica_id,
@@ -11828,11 +12248,10 @@ impl ShardEdgeHandle {
                     &mut run_id_to_root,
                 ) {
                     Ok(mj) => mj,
-                    Err(e) if meta_file_path.exists() => {
+                    Err(e) => {
                         let _ = boot_tx.send(Err(e));
                         return;
                     }
-                    Err(_) => MetaJournal::empty(),
                 };
 
                 if core.quorum.cluster_size() <= 1 {
@@ -11868,6 +12287,7 @@ impl ShardEdgeHandle {
                     query_state.sticky_cache.as_ref(),
                     false,
                 );
+                rebuild_shard_visibility_index(&mut core, &mut driver, &meta_map, &mut query_state);
                 let _ = boot_tx.send(Ok(()));
 
                 let mut peer_stub: Option<PeerNetBroadcaster> = None;
@@ -11982,6 +12402,12 @@ impl ShardEdgeHandle {
                                 .min(turn_end_ms);
                         }
                     }
+                    sync_shard_visibility_index(
+                        &mut core,
+                        &mut driver,
+                        &meta_map,
+                        &mut query_state,
+                    );
                     Self::drain_quorum_waiters(
                         &core,
                         &mut meta_journal,
@@ -12099,6 +12525,7 @@ impl ShardEdgeHandle {
             leader_quorum_ok,
             leader_addr,
             schedule_engine_slot,
+            visibility_index,
         })
     }
 
@@ -13142,11 +13569,7 @@ impl ShardEdgeHandle {
                 }
             }
         }
-        let vis_hint = query_state
-            .visibility
-            .is_some()
-            .then(|| extract_vis_hint(&cmd, now))
-            .flatten();
+        let vis_hint = extract_vis_hint(&cmd, now);
         Self::process_one_cmd_inner(
             cmd,
             now,
@@ -14081,11 +14504,23 @@ impl ShardEdgeHandle {
                                     ) {
                                         last_to_lsn = Some(cont_lsn);
                                         spawned_cont = true;
+                                        if let Some(m) = meta_map.get(&exp_key.root_exec_id) {
+                                            if let Some(&(new_root, _)) = latest_root_by_wf
+                                                .get(&(m.namespace.clone(), m.workflow_id.clone()))
+                                            {
+                                                query_state.dirty_index_keys.push(ExecutionKey {
+                                                    namespace_id: exp_key.namespace_id,
+                                                    root_exec_id: new_root,
+                                                    branch_id: 0,
+                                                });
+                                            }
+                                        }
                                         if imm_wake {
                                             *notify_wf = true;
                                         }
                                     }
                                 }
+                                query_state.dirty_index_keys.push(exp_key);
                                 archive_closed_history_to_cas_or_meta(
                                     core,
                                     driver,
@@ -15243,6 +15678,7 @@ impl ShardEdgeHandle {
                                             now,
                                         );
                                         let _ = core.terminate_workflow(driver, bkey, &term_bytes, now);
+                                        query_state.dirty_index_keys.push(bkey);
                                         archive_closed_history_to_cas_or_meta(
                                             core,
                                             driver,
@@ -15645,6 +16081,8 @@ impl ShardEdgeHandle {
                             }
                             mode.send_start_err(e);
                         } else {
+                            query_state.dirty_index_keys.push(key);
+                            sync_shard_visibility_if_committed(core, driver, meta_map, query_state, lsn);
                             let has_eager = eager_wft_opt.is_some();
                             let resp = StartWorkflowExecutionResponse {
                                 first_execution_run_id: run_id.clone(),
@@ -16031,6 +16469,8 @@ impl ShardEdgeHandle {
                         }
                         *notify_wf = true;
                     }
+                } else if let Some(lk) = leased_key_opt {
+                    query_state.dirty_index_keys.push(lk);
                 }
             }
             ShardRpcCommand::CompleteWorkflowTask {
@@ -19206,6 +19646,29 @@ impl ShardEdgeHandle {
                         let txs_c = cluster_txs.to_vec();
                         let net_c = peer_stub.clone();
                         if let Some((lsn, bits)) = staged_lsn {
+                            if let Some(ck) = completed_key {
+                                query_state.dirty_index_keys.push(ck);
+                                if let Some(m) = meta_map.get(&ck.root_exec_id) {
+                                    if let Some(&(latest_root, _)) = latest_root_by_wf
+                                        .get(&(m.namespace.clone(), m.workflow_id.clone()))
+                                    {
+                                        if latest_root != ck.root_exec_id {
+                                            query_state.dirty_index_keys.push(ExecutionKey {
+                                                namespace_id: ck.namespace_id,
+                                                root_exec_id: latest_root,
+                                                branch_id: 0,
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some(tkey) = terminal_closed_key {
+                                query_state.dirty_index_keys.push(tkey);
+                            }
+                            if let Some(nkey) = continued_new_key {
+                                query_state.dirty_index_keys.push(nkey);
+                            }
+                            sync_shard_visibility_if_committed(core, driver, meta_map, query_state, lsn);
                             Self::complete_or_park_result_on_quorum(
                                 core,
                                 meta_journal,
@@ -19745,6 +20208,7 @@ impl ShardEdgeHandle {
                     m.apply_workflow_pause(frame);
                 }
                 query_state.dirty_vis_keys.push(key);
+                query_state.dirty_index_keys.push(key);
                 if let Err(e) = Self::seal_broadcast_and_reap(
                     shard_id,
                     core,
@@ -19756,6 +20220,7 @@ impl ShardEdgeHandle {
                     let _ = reply.send(Err(e));
                 } else {
                     let req_lsn = core.wal.next_lsn().saturating_sub(1);
+                    sync_shard_visibility_if_committed(core, driver, meta_map, query_state, req_lsn);
                     Self::complete_or_park_reply_on_quorum(
                         core,
                         meta_journal,
@@ -19953,6 +20418,7 @@ impl ShardEdgeHandle {
                             });
                         match lsn_res {
                             Ok(lsn) => {
+                                query_state.dirty_index_keys.push(akey);
                                 grpc_activity_ext::record_activity_started(
                                     meta_map,
                                     meta_journal,
@@ -19960,6 +20426,7 @@ impl ShardEdgeHandle {
                                     aid,
                                     &identity,
                                 );
+                                sync_shard_visibility_if_committed(core, driver, meta_map, query_state, lsn);
                                 let self_tx_rb = cluster_txs
                                     .get(shard_id as usize)
                                     .or_else(|| cluster_txs.first())
@@ -20145,6 +20612,8 @@ impl ShardEdgeHandle {
                 );
                 match res {
                     Ok(lsn) => {
+                        query_state.dirty_index_keys.push(tok_key);
+                        sync_shard_visibility_if_committed(core, driver, meta_map, query_state, lsn);
                         Self::complete_or_park_reply_on_quorum(
                             core,
                             meta_journal,
@@ -20298,7 +20767,15 @@ impl ShardEdgeHandle {
                 );
                 match res {
                     Ok(()) => {
+                        query_state.dirty_index_keys.push(tok_key);
                         if let Some((lsn, bits)) = wait_lsn_and_bits {
+                            sync_shard_visibility_if_committed(
+                                core,
+                                driver,
+                                meta_map,
+                                query_state,
+                                lsn,
+                            );
                             Self::complete_or_park_reply_on_quorum(
                                 core,
                                 meta_journal,
@@ -20454,6 +20931,8 @@ impl ShardEdgeHandle {
                 );
                 match res {
                     Ok(lsn) => {
+                        query_state.dirty_index_keys.push(tok_key);
+                        sync_shard_visibility_if_committed(core, driver, meta_map, query_state, lsn);
                         Self::complete_or_park_reply_on_quorum(
                             core,
                             meta_journal,
@@ -20635,6 +21114,8 @@ impl ShardEdgeHandle {
                         ) {
                             let _ = reply.send(Err(e));
                         } else {
+                            query_state.dirty_index_keys.push(key);
+                            sync_shard_visibility_if_committed(core, driver, meta_map, query_state, lsn);
                             Self::complete_or_park_reply_on_quorum(
                                 core,
                                 meta_journal,
@@ -20811,6 +21292,8 @@ impl ShardEdgeHandle {
                         ) {
                             let _ = reply.send(Err(e));
                         } else {
+                            query_state.dirty_index_keys.push(key);
+                            sync_shard_visibility_if_committed(core, driver, meta_map, query_state, lsn);
                             Self::complete_or_park_reply_on_quorum(
                                 core,
                                 meta_journal,
@@ -20984,6 +21467,14 @@ impl ShardEdgeHandle {
                 });
                 match sealed {
                     Ok(applied) => {
+                        query_state.dirty_index_keys.push(key);
+                        sync_shard_visibility_if_committed(
+                            core,
+                            driver,
+                            meta_map,
+                            query_state,
+                            applied.lsn,
+                        );
                         Self::complete_or_park_reply_on_quorum(
                             core,
                             meta_journal,
@@ -21359,6 +21850,8 @@ impl ShardEdgeHandle {
                     ) {
                         let _ = reply.send(Err(e));
                     } else {
+                        query_state.dirty_index_keys.push(key);
+                        sync_shard_visibility_if_committed(core, driver, meta_map, query_state, lsn);
                         let txs_c = cluster_txs.to_vec();
                         let net_c = peer_stub.clone();
                         Self::complete_or_park_reply_on_quorum(
@@ -21776,6 +22269,7 @@ impl ShardEdgeHandle {
                                             now,
                                         );
                                         let _ = core.terminate_workflow(driver, bkey, &term_bytes, now);
+                                        query_state.dirty_index_keys.push(bkey);
                                         archive_closed_history_to_cas_or_meta(
                                             core,
                                             driver,
@@ -22074,7 +22568,7 @@ impl ShardEdgeHandle {
                             query_state.earliest_wft_backoff_ms.min(wake_at);
                     }
                     meta_map.insert(child_key.root_exec_id, c_meta);
-                    let _ = Self::seal_broadcast_and_reap(
+                    let _ = Self::seal_if_batch_saturated(
                         shard_id,
                         core,
                         driver,
@@ -22314,7 +22808,7 @@ impl ShardEdgeHandle {
                         }
                         _ => {}
                     }
-                    let _ = Self::seal_broadcast_and_reap(
+                    let _ = Self::seal_if_batch_saturated(
                         shard_id,
                         core,
                         driver,
@@ -22631,7 +23125,7 @@ impl ShardEdgeHandle {
                         ) {
                             term_deferred_ops.push(d_op);
                         }
-                        if let Err(e) = Self::seal_broadcast_and_reap(
+                        if let Err(e) = Self::seal_if_batch_saturated(
                             shard_id,
                             core,
                             driver,
@@ -22641,6 +23135,8 @@ impl ShardEdgeHandle {
                         ) {
                             let _ = reply.send(Err(e));
                         } else {
+                            query_state.dirty_index_keys.push(key);
+                            sync_shard_visibility_if_committed(core, driver, meta_map, query_state, lsn);
                             let txs_c = cluster_txs.to_vec();
                             let net_c = peer_stub.clone();
                             Self::complete_or_park_reply_on_quorum(
@@ -22773,7 +23269,7 @@ impl ShardEdgeHandle {
                                 m.signal_req_ids.insert(req.request_id);
                             }
                         }
-                        if let Err(e) = Self::seal_broadcast_and_reap(
+                        if let Err(e) = Self::seal_if_batch_saturated(
                             shard_id,
                             core,
                             driver,
@@ -22783,6 +23279,8 @@ impl ShardEdgeHandle {
                         ) {
                             let _ = reply.send(Err(e));
                         } else {
+                            query_state.dirty_index_keys.push(key);
+                            sync_shard_visibility_if_committed(core, driver, meta_map, query_state, lsn);
                             Self::complete_or_park_reply_on_quorum(
                                 core,
                                 meta_journal,
@@ -22979,7 +23477,7 @@ impl ShardEdgeHandle {
                                 m.cancel_req_ids.insert(req.request_id);
                             }
                         }
-                        if let Err(e) = Self::seal_broadcast_and_reap(
+                        if let Err(e) = Self::seal_if_batch_saturated(
                             shard_id,
                             core,
                             driver,
@@ -22989,6 +23487,8 @@ impl ShardEdgeHandle {
                         ) {
                             let _ = reply.send(Err(e));
                         } else {
+                            query_state.dirty_index_keys.push(peek_key);
+                            sync_shard_visibility_if_committed(core, driver, meta_map, query_state, lsn);
                             Self::complete_or_park_reply_on_quorum(
                                 core,
                                 meta_journal,
@@ -24653,7 +25153,7 @@ impl ShardEdgeHandle {
                             *notify_act = true;
                             fork_wake_bits |= 2;
                         }
-                        if let Err(e) = Self::seal_broadcast_and_reap(
+                        if let Err(e) = Self::seal_if_batch_saturated(
                             shard_id,
                             core,
                             driver,
@@ -24663,6 +25163,18 @@ impl ShardEdgeHandle {
                         ) {
                             let _ = reply.send(Err(e));
                         } else {
+                            let total_b = meta_map
+                                .get(&parent_key.root_exec_id)
+                                .map(|m| m.next_branch_id)
+                                .unwrap_or(1);
+                            for bid in 0..total_b {
+                                query_state.dirty_index_keys.push(ExecutionKey {
+                                    namespace_id: parent_key.namespace_id,
+                                    root_exec_id: parent_key.root_exec_id,
+                                    branch_id: bid,
+                                });
+                            }
+                            sync_shard_visibility_if_committed(core, driver, meta_map, query_state, lsn);
                             let resp = ForkWorkflowExecutionResponse {
                                 child_executions: children,
                                 fork_latency_ns: fork_ns,
@@ -24849,6 +25361,7 @@ impl ShardEdgeHandle {
                             }
                         }
                         query_state.dirty_vis_keys.push(key);
+                        query_state.dirty_index_keys.push(key);
                         query_state
                             .updates
                             .abort_all_uncompleted(key, "Workflow branch was pruned");
@@ -24908,6 +25421,7 @@ impl ShardEdgeHandle {
                         let txs_c = cluster_txs.to_vec();
                         let net_c = peer_stub.clone();
                         if let Some(lsn) = last_lsn {
+                            sync_shard_visibility_if_committed(core, driver, meta_map, query_state, lsn);
                             Self::complete_or_park_reply_on_quorum(
                                 core,
                                 meta_journal,
@@ -24938,7 +25452,8 @@ impl ShardEdgeHandle {
                 }
             }
             ShardRpcCommand::SimulateWorkerLeaseExpiry { advance_ms, reply } => {
-                let target = core.timers.cursor_ms() + advance_ms;
+                let prev_cursor = core.timers.cursor_ms();
+                let target = prev_cursor + advance_ms;
                 let fired = core.tick_timers(driver, target).unwrap_or(0);
                 if fired > 0 {
                     let _ = Self::seal_broadcast_and_reap(
@@ -24951,6 +25466,12 @@ impl ShardEdgeHandle {
                     );
                     *notify_wf = true;
                     *notify_act = true;
+                    core.for_each_hot_slot(|s| {
+                        if s.last_active_ms >= prev_cursor {
+                            query_state.dirty_index_keys.push(s.key);
+                        }
+                    });
+                    sync_shard_visibility_index(core, driver, meta_map, query_state);
                     Self::drain_expired_wft_leases_and_buffered(
                         shard_id,
                         replica_id,
@@ -25653,6 +26174,7 @@ impl ShardEdgeHandle {
                                             now,
                                         );
                                         let _ = core.terminate_workflow(driver, bkey, &term_bytes, now);
+                                        query_state.dirty_index_keys.push(bkey);
                                         archive_closed_history_to_cas_or_meta(
                                             core,
                                             driver,
@@ -25811,7 +26333,7 @@ impl ShardEdgeHandle {
                                                 m.signal_req_ids.insert(req.request_id);
                                             }
                                         }
-                                        if let Err(e) = Self::seal_broadcast_and_reap(
+                                        if let Err(e) = Self::seal_if_batch_saturated(
                                             shard_id,
                                             core,
                                             driver,
@@ -25821,6 +26343,14 @@ impl ShardEdgeHandle {
                                         ) {
                                             let _ = reply.send(Err(e));
                                         } else {
+                                            query_state.dirty_index_keys.push(cur_key);
+                                            sync_shard_visibility_if_committed(
+                                                core,
+                                                driver,
+                                                meta_map,
+                                                query_state,
+                                                lsn,
+                                            );
                                             let resp = SignalWithStartWorkflowExecutionResponse {
                                                 run_id: cur_run_id_full,
                                                 started: false,
@@ -26132,7 +26662,7 @@ impl ShardEdgeHandle {
                                         query_state.earliest_wft_backoff_ms.min(wake_at);
                                 }
                                 meta_map.insert(key.root_exec_id, sws_meta);
-                                if let Err(e) = Self::seal_broadcast_and_reap(
+                                if let Err(e) = Self::seal_if_batch_saturated(
                                     shard_id,
                                     core,
                                     driver,
@@ -26142,6 +26672,14 @@ impl ShardEdgeHandle {
                                 ) {
                                     let _ = reply.send(Err(e));
                                 } else {
+                                    query_state.dirty_index_keys.push(key);
+                                    sync_shard_visibility_if_committed(
+                                        core,
+                                        driver,
+                                        meta_map,
+                                        query_state,
+                                        sig_lsn,
+                                    );
                                     let resp = SignalWithStartWorkflowExecutionResponse {
                                         run_id: run_id.clone(),
                                         started: true,
@@ -26554,7 +27092,7 @@ impl ShardEdgeHandle {
                                 m.signal_req_ids.insert(req.request_id);
                             }
                         }
-                        let _ = Self::seal_broadcast_and_reap(
+                        let _ = Self::seal_if_batch_saturated(
                             shard_id,
                             core,
                             driver,
@@ -26836,7 +27374,7 @@ impl ShardEdgeHandle {
                 };
                 match cancel_res {
                     Ok(lsn) => {
-                        let _ = Self::seal_broadcast_and_reap(
+                        let _ = Self::seal_if_batch_saturated(
                             shard_id,
                             core,
                             driver,
@@ -27196,7 +27734,7 @@ impl ShardEdgeHandle {
                                 },
                             );
                         }
-                        let _ = Self::seal_broadcast_and_reap(
+                        let _ = Self::seal_if_batch_saturated(
                             shard_id,
                             core,
                             driver,
@@ -27295,7 +27833,7 @@ impl ShardEdgeHandle {
                         }
                     }
                     if let Some(lsn) = last_lsn {
-                        let _ = Self::seal_broadcast_and_reap(
+                        let _ = Self::seal_if_batch_saturated(
                             shard_id,
                             core,
                             driver,
@@ -33776,181 +34314,14 @@ impl tonic::codegen::Service<HttpRequest<TonicBody>> for TemporalWorkflowService
                                     None
                                 };
                                 let inner = r.into_inner();
-                                check_ident_len("namespace", &inner.namespace)?;
-                                scope.check_namespace(&inner.namespace)?;
-                                crate::edge::visibility_filter::validate_visibility_query_syntax(
-                                    &inner.query,
-                                )?;
-                                svc.validate_known_visibility_query_fields(
-                                    &inner.namespace,
-                                    &inner.query,
+                                svc.execute_list_workflow_executions_internal(
+                                    &scope,
+                                    inner,
+                                    is_forwarded,
+                                    only_shard,
                                 )
-                                .await?;
-                                let offset = if inner.next_page_token.is_empty() {
-                                    0usize
-                                } else if inner.next_page_token.len() == 8 {
-                                    u64::from_le_bytes(
-                                        inner.next_page_token[0..8].try_into().unwrap(),
-                                    ) as usize
-                                } else {
-                                    return Err(Status::invalid_argument("invalid next_page_token"));
-                                };
-                                let page_sz = if inner.page_size <= 0 {
-                                    100usize
-                                } else {
-                                    (inner.page_size as usize).min(1000)
-                                };
-                                let has_custom_order =
-                                    inner.query.to_ascii_uppercase().contains("ORDER BY");
-                                let needed_per_shard = offset.saturating_add(page_sz).saturating_add(1);
-                                let mut all_items: Vec<(u64, WorkflowExecutionInfo)> = Vec::new();
-                                if let Some(idx) = only_shard {
-                                    if let Some(s) = svc.shards.get(idx) {
-                                        if s.is_clustered() && !s.is_leader() {
-                                            return Err(Status::unavailable("not shard leader"));
-                                        }
-                                        let (tx, rx) = oneshot::channel();
-                                        if s.tx
-                                            .send(ShardRpcCommand::ListShardWorkflows {
-                                                namespace: inner.namespace.clone(),
-                                                query: inner.query.clone(),
-                                                reply: tx,
-                                            })
-                                            .is_ok()
-                                        {
-                                            if let Ok(part_res) = rx.await {
-                                                let mut part = part_res?;
-                                                all_items.append(&mut part);
-                                            }
-                                        }
-                                    }
-                                } else {
-                                    for (idx, s) in svc.shards.iter().enumerate() {
-                                        if !is_forwarded && s.is_clustered() && !s.is_leader() {
-                                            let mut shard_page_tok = Vec::new();
-                                            let mut fetched_for_shard = 0usize;
-                                            let shard_req_page_size = if has_custom_order {
-                                                1000i32
-                                            } else {
-                                                needed_per_shard.clamp(1, 1000) as i32
-                                            };
-                                            loop {
-                                                let per_shard_req = ListWorkflowExecutionsRequest {
-                                                    namespace: inner.namespace.clone(),
-                                                    page_size: shard_req_page_size,
-                                                    next_page_token: shard_page_tok.clone(),
-                                                    query: inner.query.clone(),
-                                                };
-                                                match svc
-                                                    .forward_unary_to_leader_shard::<
-                                                        ListWorkflowExecutionsRequest,
-                                                        ListWorkflowExecutionsResponse,
-                                                    >(
-                                                        s,
-                                                        &scope,
-                                                        "/temporal.api.workflowservice.v1.WorkflowService/ListWorkflowExecutions",
-                                                        Some(idx),
-                                                        &per_shard_req,
-                                                    )
-                                                    .await
-                                                {
-                                                    Some(fwd_res) => {
-                                                        let part_resp = fwd_res?;
-                                                        fetched_for_shard += part_resp.executions.len();
-                                                        for info in part_resp.executions {
-                                                            let sort_ms = info
-                                                                .start_time
-                                                                .as_ref()
-                                                                .map(|t| t.to_epoch_millis())
-                                                                .unwrap_or(0);
-                                                            all_items.push((sort_ms, info));
-                                                        }
-                                                        if part_resp.next_page_token.is_empty()
-                                                            || (!has_custom_order
-                                                                && fetched_for_shard >= needed_per_shard)
-                                                        {
-                                                            break;
-                                                        }
-                                                        shard_page_tok = part_resp.next_page_token;
-                                                    }
-                                                    None => {
-                                                        if s.is_clustered() && !s.is_leader() {
-                                                            return Err(Status::unavailable(
-                                                                "no active shard leader",
-                                                            ));
-                                                        }
-                                                        let (tx, rx) = oneshot::channel();
-                                                        if s.tx
-                                                            .send(ShardRpcCommand::ListShardWorkflows {
-                                                                namespace: inner.namespace.clone(),
-                                                                query: inner.query.clone(),
-                                                                reply: tx,
-                                                            })
-                                                            .is_ok()
-                                                        {
-                                                            if let Ok(part_res) = rx.await {
-                                                                let mut part = part_res?;
-                                                                all_items.append(&mut part);
-                                                            }
-                                                        }
-                                                        break;
-                                                    }
-                                                }
-                                            }
-                                            continue;
-                                        }
-                                        let (tx, rx) = oneshot::channel();
-                                        if s.tx
-                                            .send(ShardRpcCommand::ListShardWorkflows {
-                                                namespace: inner.namespace.clone(),
-                                                query: inner.query.clone(),
-                                                reply: tx,
-                                            })
-                                            .is_ok()
-                                        {
-                                            if let Ok(part_res) = rx.await {
-                                                let mut part = part_res?;
-                                                all_items.append(&mut part);
-                                            }
-                                        }
-                                    }
-                                }
-                                all_items.sort_by(|a, b| {
-                                    b.0.cmp(&a.0).then_with(|| {
-                                        let wa = a
-                                            .1
-                                            .execution
-                                            .as_ref()
-                                            .map(|e| e.workflow_id.as_str())
-                                            .unwrap_or("");
-                                        let wb = b
-                                            .1
-                                            .execution
-                                            .as_ref()
-                                            .map(|e| e.workflow_id.as_str())
-                                            .unwrap_or("");
-                                        wa.cmp(wb)
-                                    })
-                                });
-                                crate::edge::visibility_filter::apply_order_by(
-                                    &inner.query,
-                                    &mut all_items,
-                                )?;
-                                let slice_start = offset.min(all_items.len());
-                                let slice_end = (slice_start + page_sz).min(all_items.len());
-                                let next_token = if slice_end < all_items.len() {
-                                    (slice_end as u64).to_le_bytes().to_vec()
-                                } else {
-                                    Vec::new()
-                                };
-                                let executions = all_items[slice_start..slice_end]
-                                    .iter()
-                                    .map(|(_, info)| info.clone())
-                                    .collect();
-                                Ok(Response::new(ListWorkflowExecutionsResponse {
-                                    executions,
-                                    next_page_token: next_token,
-                                }))
+                                .await
+                                .map(Response::new)
                             }
                         }
                     )
@@ -33985,51 +34356,47 @@ impl tonic::codegen::Service<HttpRequest<TonicBody>> for TemporalWorkflowService
                                     &filter_query,
                                 )
                                 .await?;
-                                let status_label = |code: i32| -> &'static str {
-                                    match code {
-                                        1 => "Running",
-                                        2 => "Completed",
-                                        3 => "Failed",
-                                        4 => "Canceled",
-                                        5 => "Terminated",
-                                        6 => "ContinuedAsNew",
-                                        7 => "TimedOut",
-                                        8 => "Paused",
-                                        _ => "Unspecified",
-                                    }
-                                };
+                                let compiled =
+                                    crate::edge::visibility_filter::compile_visibility_query(
+                                        &filter_query,
+                                    )?;
+                                let ns_norm = normalize_ns(&inner.namespace);
+                                let ns_id = (xxh3_64(ns_norm.as_bytes()) as u32).max(1);
                                 let mut total = 0i64;
                                 let mut group_counts: std::collections::BTreeMap<String, i64> =
                                     std::collections::BTreeMap::new();
+                                let accumulate_local_shard = |s: &ShardEdgeHandle,
+                                                              total: &mut i64,
+                                                              group_counts: &mut std::collections::BTreeMap<String, i64>|
+                                 -> Result<(), Status> {
+                                    let (shard_total, shard_by_status) = {
+                                        let guard = s.visibility_index().read().map_err(|_| {
+                                            Status::internal("visibility index lock poisoned")
+                                        })?;
+                                        guard.count(&ns_norm, ns_id, compiled.as_ref())?
+                                    };
+                                    *total += shard_total;
+                                    if group_by_status {
+                                        for (code, &cnt) in shard_by_status.iter().enumerate() {
+                                            if cnt > 0 {
+                                                let label =
+                                                    crate::shard_visibility::status_code_label(
+                                                        code as i32,
+                                                    );
+                                                *group_counts
+                                                    .entry(label.to_string())
+                                                    .or_insert(0) += cnt;
+                                            }
+                                        }
+                                    }
+                                    Ok(())
+                                };
                                 if let Some(idx) = only_shard {
                                     if let Some(s) = svc.shards.get(idx) {
                                         if s.is_clustered() && !s.is_leader() {
                                             return Err(Status::unavailable("not shard leader"));
                                         }
-                                        let (tx, rx) = oneshot::channel();
-                                        if s.tx
-                                            .send(ShardRpcCommand::ListShardWorkflows {
-                                                namespace: inner.namespace.clone(),
-                                                query: filter_query,
-                                                reply: tx,
-                                            })
-                                            .is_ok()
-                                        {
-                                            if let Ok(part_res) = rx.await {
-                                                let items = part_res?;
-                                                total += items.len() as i64;
-                                                if group_by_status {
-                                                    for (_, info) in items {
-                                                        *group_counts
-                                                            .entry(
-                                                                status_label(info.status)
-                                                                    .to_string(),
-                                                            )
-                                                            .or_insert(0) += 1;
-                                                    }
-                                                }
-                                            }
-                                        }
+                                        accumulate_local_shard(s, &mut total, &mut group_counts)?;
                                     }
                                 } else {
                                     for (idx, s) in svc.shards.iter().enumerate() {
@@ -34076,30 +34443,7 @@ impl tonic::codegen::Service<HttpRequest<TonicBody>> for TemporalWorkflowService
                                                 }
                                             }
                                         }
-                                        let (tx, rx) = oneshot::channel();
-                                        if s.tx
-                                            .send(ShardRpcCommand::ListShardWorkflows {
-                                                namespace: inner.namespace.clone(),
-                                                query: filter_query.clone(),
-                                                reply: tx,
-                                            })
-                                            .is_ok()
-                                        {
-                                            if let Ok(part_res) = rx.await {
-                                                let items = part_res?;
-                                                total += items.len() as i64;
-                                                if group_by_status {
-                                                    for (_, info) in items {
-                                                        *group_counts
-                                                            .entry(
-                                                                status_label(info.status)
-                                                                    .to_string(),
-                                                            )
-                                                            .or_insert(0) += 1;
-                                                    }
-                                                }
-                                            }
-                                        }
+                                        accumulate_local_shard(s, &mut total, &mut group_counts)?;
                                     }
                                 }
                                 let groups = if group_by_status {
@@ -36794,6 +37138,7 @@ mod track_b_hardening_tests {
     use tonic::Code;
 
     mod reset_workflow_tests;
+    mod shard_visibility_tests;
 
     struct ScopedTestDir(PathBuf);
     impl ScopedTestDir {
@@ -37887,6 +38232,9 @@ mod track_b_hardening_tests {
             leader_quorum_ok: Arc::new(AtomicBool::new(false)),
             leader_addr: Arc::new(RwLock::new(Some(format!("http://{leader_grpc_addr}")))),
             schedule_engine_slot: Arc::new(RwLock::new(None)),
+            visibility_index: Arc::new(RwLock::new(
+                crate::shard_visibility::ShardVisibilityIndex::new(),
+            )),
         };
 
         let follower_http_probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -41179,6 +41527,9 @@ mod track_b_hardening_tests {
             leader_quorum_ok: Arc::new(AtomicBool::new(false)),
             leader_addr: Arc::new(RwLock::new(None)),
             schedule_engine_slot: Arc::new(RwLock::new(None)),
+            visibility_index: Arc::new(RwLock::new(
+                crate::shard_visibility::ShardVisibilityIndex::new(),
+            )),
         };
         let nq_probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let nq_addr = nq_probe.local_addr().unwrap();
@@ -42788,4 +43139,8 @@ mod track_b_hardening_tests {
     mod worker_heartbeat_parity_tests;
 
     mod drain_ratelimit_edge_tests;
+
+    mod commit_batching_tests;
+
+    mod schedule_burst_tests;
 }

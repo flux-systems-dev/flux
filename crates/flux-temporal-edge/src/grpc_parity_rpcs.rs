@@ -100,6 +100,7 @@ impl TemporalWorkflowServiceServer {
                     next_page_token: inner.next_page_token,
                     query: inner.query,
                 },
+                false,
                 None,
             )
             .await?;

@@ -5,6 +5,7 @@
 //! Identical contexts across `fork(32)` branches deduplicate automatically in ~15ns via a
 //! pre-sized SwissTable (`hashbrown::HashTable`).
 
+use crate::blob_cache::BlobReadCache;
 use flux_io::{DmaBufferPool, FileSlot, IoDriver, SECTOR_SIZE};
 use hashbrown::HashTable;
 use std::io;
@@ -77,21 +78,29 @@ pub struct Blake3CasArena {
     file: FileSlot,
     dma_buf_idx: u16,
     max_sectors: u64,
+    hard_max_sectors: u64,
     next_sector: u64,
     index: HashTable<CasIndexEntry>,
     max_entries: usize,
     pinned_bitmap: Vec<u64>,
+    bitmap_set_bits: u64,
     dedup_hits: u64,
     physical_bytes_written: u64,
     wrap_count: u64,
+    grow_count: u64,
     reclaimed_sectors: u64,
     saw_nonzero_start_sector: bool,
     has_legacy_zero_overlap: bool,
+    read_cache: BlobReadCache,
 }
 
 impl Blake3CasArena {
+    /// Maximum CAS index entry cap across auto-growth (1M unique blobs).
+    const MAX_AUTO_GROW_ENTRIES: usize = 1_048_576;
+
     /// Create a pre-allocated CAS arena capable of indexing `max_entries` unique blobs with zero
-    /// runtime HashTable reallocations.
+    /// runtime HashTable reallocations. Defaults `hard_max_sectors = max_sectors` (no auto-grow
+    /// until `set_max_arena_bytes` is called).
     pub fn new(
         pool: &mut DmaBufferPool,
         file: FileSlot,
@@ -119,17 +128,240 @@ impl Blake3CasArena {
             file,
             dma_buf_idx,
             max_sectors,
+            hard_max_sectors: max_sectors,
             next_sector: 0,
             index: HashTable::with_capacity(max_entries.saturating_mul(2).max(16)),
             max_entries,
             pinned_bitmap: vec![0u64; bitmap_words],
+            bitmap_set_bits: 0,
             dedup_hits: 0,
             physical_bytes_written: 0,
             wrap_count: 0,
+            grow_count: 0,
             reclaimed_sectors: 0,
             saw_nonzero_start_sector: false,
             has_legacy_zero_overlap: false,
+            read_cache: BlobReadCache::disabled(),
         })
+    }
+
+    /// Open a CAS arena over an existing segment file, adopting `actual_segment_len.max(initial_bytes)`
+    /// so an auto-grown `.flux.cas` file recovers all pre- and post-growth sectors seamlessly after
+    /// crash/restart without truncation. Defaults `hard_max_sectors = max_sectors` until
+    /// `set_max_arena_bytes` is called.
+    pub fn open<D: IoDriver>(
+        driver: &D,
+        pool: &mut DmaBufferPool,
+        file: FileSlot,
+        initial_bytes: u64,
+        max_entries: usize,
+    ) -> io::Result<Self> {
+        let actual_len = driver.segment_len(file)?;
+        let effective_bytes = actual_len.max(initial_bytes);
+        let eff_entries = if effective_bytes > initial_bytes && initial_bytes > 0 {
+            let scaled = ((max_entries as u128)
+                .saturating_mul(effective_bytes as u128)
+                / (initial_bytes as u128)) as usize;
+            let sector_cap = ((effective_bytes / (SECTOR_SIZE as u64)) as usize)
+                .max(max_entries)
+                .min(Self::MAX_AUTO_GROW_ENTRIES);
+            scaled.max(max_entries).min(sector_cap)
+        } else {
+            max_entries
+        };
+        Self::new(pool, file, effective_bytes, eff_entries)
+    }
+
+    /// Configure the hard auto-grow ceiling (`max_arena_bytes`, clamped to `>= current size` and
+    /// within the `u32` sector address space). When `max_sectors < hard_max_sectors`, the cold slow
+    /// path inside `put_blob_tracked_with_gc_priority` automatically doubles `.flux.cas` on disk
+    /// whenever all 5 GC passes cannot reclaim enough space.
+    pub fn set_max_arena_bytes(&mut self, max_arena_bytes: u64) -> io::Result<()> {
+        if max_arena_bytes == 0 || !max_arena_bytes.is_multiple_of(SECTOR_SIZE as u64) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "CAS max_arena_bytes must be a positive multiple of 4096",
+            ));
+        }
+        let hard_max = max_arena_bytes / (SECTOR_SIZE as u64);
+        if hard_max > u32::MAX as u64 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "CAS max_arena_bytes exceeds u32 CasTicket sector address space",
+            ));
+        }
+        self.hard_max_sectors = hard_max.max(self.max_sectors);
+        Ok(())
+    }
+
+    /// Number of sectors reserved exclusively for in-flight workflow completions/terminations
+    /// once the arena reaches `hard_max_sectors` (8% of the hard ceiling).
+    #[inline]
+    pub fn reserved_completion_sectors(hard_max_sectors: u64) -> u64 {
+        hard_max_sectors.saturating_mul(8) / 100
+    }
+
+    #[inline]
+    pub fn hard_max_sectors(&self) -> u64 {
+        self.hard_max_sectors
+    }
+
+    #[inline]
+    pub fn grow_count(&self) -> u64 {
+        self.grow_count
+    }
+
+    #[inline]
+    pub fn pinned_sectors_count(&self) -> u64 {
+        self.bitmap_set_bits
+    }
+
+    #[inline]
+    pub fn is_at_hard_ceiling(&self) -> bool {
+        self.max_sectors >= self.hard_max_sectors
+    }
+
+    /// Returns `true` when the arena can still auto-grow OR its currently pinned sectors remain
+    /// below the 92% admission threshold at `hard_max_sectors` (leaving 8% reserved for in-flight
+    /// workflow completions/terminations to prevent CAS exhaustion deadlock).
+    #[inline]
+    pub fn has_admission_headroom(&self) -> bool {
+        if self.max_sectors < self.hard_max_sectors {
+            return true;
+        }
+        let reserved = Self::reserved_completion_sectors(self.hard_max_sectors);
+        if reserved == 0 {
+            return true;
+        }
+        self.bitmap_set_bits < self.hard_max_sectors.saturating_sub(reserved)
+    }
+
+    #[inline]
+    fn count_bitmap_bits(bitmap: &[u64]) -> u64 {
+        bitmap.iter().map(|w| w.count_ones() as u64).sum()
+    }
+
+    #[inline]
+    fn mark_self_sector_range(&mut self, start_sector: u64, sectors_needed: u64) {
+        let end = start_sector
+            .saturating_add(sectors_needed)
+            .min(self.max_sectors);
+        let mut s = start_sector;
+        let mut added = 0u64;
+        while s < end {
+            let word = (s >> 6) as usize;
+            let bit = (s & 63) as u32;
+            if bit == 0 && s + 64 <= end {
+                let old = self.pinned_bitmap[word];
+                self.pinned_bitmap[word] = u64::MAX;
+                added += (!old).count_ones() as u64;
+                s += 64;
+            } else {
+                let mask = 1u64 << bit;
+                let old = self.pinned_bitmap[word];
+                self.pinned_bitmap[word] = old | mask;
+                if (old & mask) == 0 {
+                    added += 1;
+                }
+                s += 1;
+            }
+        }
+        self.bitmap_set_bits = self.bitmap_set_bits.saturating_add(added);
+    }
+
+    #[inline]
+    fn clear_self_sector_range(&mut self, start_sector: u64, sectors_needed: u64) {
+        let end = start_sector
+            .saturating_add(sectors_needed)
+            .min(self.max_sectors);
+        let mut s = start_sector;
+        let mut removed = 0u64;
+        while s < end {
+            let word = (s >> 6) as usize;
+            let bit = (s & 63) as u32;
+            if bit == 0 && s + 64 <= end {
+                let old = self.pinned_bitmap[word];
+                self.pinned_bitmap[word] = 0;
+                removed += old.count_ones() as u64;
+                s += 64;
+            } else {
+                let mask = 1u64 << bit;
+                let old = self.pinned_bitmap[word];
+                self.pinned_bitmap[word] = old & !mask;
+                if (old & mask) != 0 {
+                    removed += 1;
+                }
+                s += 1;
+            }
+        }
+        self.bitmap_set_bits = self.bitmap_set_bits.saturating_sub(removed);
+    }
+
+    /// Cold slow-path arena expansion: doubles `self.max_sectors` (clamped to `hard_max_sectors`
+    /// and at least `min_target_sectors`), extends the underlying segment file in-place via
+    /// `IoDriver::grow_segment`, and resizes the pinned bitmap and SwissTable capacity cleanly.
+    fn grow_arena_to<D: IoDriver>(
+        &mut self,
+        driver: &mut D,
+        min_target_sectors: u64,
+    ) -> io::Result<u64> {
+        if self.max_sectors >= self.hard_max_sectors {
+            return Ok(self.max_sectors);
+        }
+        let old_max_sectors = self.max_sectors;
+        let new_max_sectors = old_max_sectors
+            .saturating_mul(2)
+            .max(min_target_sectors)
+            .min(self.hard_max_sectors);
+        if new_max_sectors <= old_max_sectors {
+            return Ok(old_max_sectors);
+        }
+        let new_size_bytes = new_max_sectors
+            .checked_mul(SECTOR_SIZE as u64)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "CAS grow size overflow"))?;
+        // Extend backing file first so an OS ENOSPC error leaves in-memory state untouched.
+        driver.grow_segment(self.file, new_size_bytes)?;
+
+        let new_words = (new_max_sectors as usize).div_ceil(64).max(1);
+        if new_words > self.pinned_bitmap.len() {
+            self.pinned_bitmap.resize(new_words, 0u64);
+        }
+        let scaled_entries = ((self.max_entries as u128)
+            .saturating_mul(new_max_sectors as u128)
+            / (old_max_sectors.max(1) as u128)) as usize;
+        let entry_cap = (new_max_sectors as usize)
+            .max(self.max_entries)
+            .min(Self::MAX_AUTO_GROW_ENTRIES);
+        let new_max_entries = scaled_entries
+            .max(self.max_entries)
+            .max(self.index.len().saturating_add(64))
+            .min(entry_cap);
+        if new_max_entries > self.max_entries {
+            let additional = new_max_entries.saturating_sub(self.index.len());
+            self.index
+                .reserve(additional, |e| CasIndexEntry::short_hash(&e.blake3_256));
+            self.max_entries = new_max_entries;
+        }
+        self.max_sectors = new_max_sectors;
+        self.grow_count += 1;
+        Ok(new_max_sectors)
+    }
+
+    /// Reserves `budget_bytes` of memory for copies of blobs that were read or written, so that
+    /// reading one again is a copy and not a device read. Off until this is called.
+    pub fn enable_read_cache(&mut self, budget_bytes: usize) {
+        self.read_cache = BlobReadCache::with_budget(budget_bytes);
+    }
+
+    #[inline]
+    pub fn read_cache_budget_bytes(&self) -> usize {
+        self.read_cache.budget_bytes()
+    }
+
+    /// Reads answered from memory, and reads that went to the device.
+    #[inline]
+    pub fn read_cache_hits_and_misses(&self) -> (u64, u64) {
+        (self.read_cache.hits(), self.read_cache.misses())
     }
 
     #[inline]
@@ -328,10 +560,12 @@ impl Blake3CasArena {
     pub fn reset_for_replay(&mut self) {
         self.index.clear();
         self.pinned_bitmap.fill(0);
+        self.bitmap_set_bits = 0;
         self.next_sector = 0;
         self.saw_nonzero_start_sector = false;
         self.has_legacy_zero_overlap = false;
         self.wrap_count = 0;
+        self.read_cache.clear();
     }
 
     /// Stream `ticket`'s sectors through the pre-allocated 4 KiB CAS DMA page and verify its
@@ -442,12 +676,7 @@ impl Blake3CasArena {
 
             if let Some(true_sec) = resolved_legacy_sec {
                 self.next_sector = self.next_sector.max(true_sec + secs);
-                Self::mark_sector_range_in_bitmap(
-                    &mut self.pinned_bitmap,
-                    true_sec,
-                    secs,
-                    self.max_sectors,
-                );
+                self.mark_self_sector_range(true_sec, secs);
                 if let Some(entry) = self.index.find_mut(hash64, |e| {
                     e.blake3_256 == digest && e.byte_len == byte_len && e.start_sector == start_sec
                 }) {
@@ -461,12 +690,7 @@ impl Blake3CasArena {
                     let _ = found.remove();
                     evicted += 1;
                 }
-                Self::clear_sector_range_in_bitmap(
-                    &mut self.pinned_bitmap,
-                    start_sec,
-                    secs,
-                    self.max_sectors,
-                );
+                self.clear_self_sector_range(start_sec, secs);
             }
         }
         Ok(evicted)
@@ -638,12 +862,7 @@ impl Blake3CasArena {
         if start_sector > 0 {
             self.saw_nonzero_start_sector = true;
         }
-        Self::mark_sector_range_in_bitmap(
-            &mut self.pinned_bitmap,
-            start_sector,
-            sectors_needed,
-            self.max_sectors,
-        );
+        self.mark_self_sector_range(start_sector, sectors_needed);
         if self.wrap_count == 0 {
             self.next_sector = if end_sector >= self.max_sectors {
                 0
@@ -697,6 +916,7 @@ impl Blake3CasArena {
     {
         self.pinned_bitmap.fill(0);
         mark_pins(&mut self.pinned_bitmap, self.max_sectors);
+        self.bitmap_set_bits = Self::count_bitmap_bits(&self.pinned_bitmap);
         let max_sec = self.max_sectors;
         let bm = &self.pinned_bitmap;
         let mut swept = 0u64;
@@ -731,12 +951,7 @@ impl Blake3CasArena {
             self.dedup_hits += 1;
             if modern_exact && old_entry.start_sector != start_sector {
                 relocated = true;
-                Self::clear_sector_range_in_bitmap(
-                    &mut self.pinned_bitmap,
-                    old_entry.start_sector,
-                    sectors_needed,
-                    self.max_sectors,
-                );
+                self.clear_self_sector_range(old_entry.start_sector, sectors_needed);
                 self.reclaimed_sectors += sectors_needed;
             } else if !modern_exact {
                 // Legacy `start_sector == 0` duplicate: re-insert and preserve unresolved legacy table.
@@ -746,12 +961,7 @@ impl Blake3CasArena {
                     |e| CasIndexEntry::short_hash(&e.blake3_256),
                 );
                 if start_sector + sectors_needed <= self.max_sectors {
-                    Self::mark_sector_range_in_bitmap(
-                        &mut self.pinned_bitmap,
-                        start_sector,
-                        sectors_needed,
-                        self.max_sectors,
-                    );
+                    self.mark_self_sector_range(start_sector, sectors_needed);
                     self.next_sector = self.next_sector.max(start_sector + sectors_needed);
                 }
                 return;
@@ -789,6 +999,9 @@ impl Blake3CasArena {
                     }
                     keep
                 });
+                if overwrote_prior {
+                    self.bitmap_set_bits = Self::count_bitmap_bits(&self.pinned_bitmap);
+                }
             }
             self.reclaimed_sectors += swept_sectors;
             if relocated || overwrote_prior {
@@ -797,12 +1010,7 @@ impl Blake3CasArena {
             }
         }
         if start_sector + sectors_needed <= self.max_sectors {
-            Self::mark_sector_range_in_bitmap(
-                &mut self.pinned_bitmap,
-                start_sector,
-                sectors_needed,
-                self.max_sectors,
-            );
+            self.mark_self_sector_range(start_sector, sectors_needed);
             let next = start_sector + sectors_needed;
             self.next_sector = if modern_exact {
                 if did_wrap_overwrite {
@@ -854,6 +1062,29 @@ impl Blake3CasArena {
         driver: &mut D,
         pool: &mut DmaBufferPool,
         payload: &[u8],
+        collect_live_pins: F,
+    ) -> io::Result<(CasTicket, bool)>
+    where
+        D: IoDriver,
+        F: FnMut(&mut [u64], u64, usize),
+    {
+        self.put_blob_tracked_with_gc_priority(driver, pool, payload, true, collect_live_pins)
+    }
+
+    /// Priority-aware variant of `put_blob_tracked_with_gc`:
+    /// - When `allow_headroom == false` (new workflow admission / external signals) and the arena
+    ///   has reached `hard_max_sectors`, rejects allocations that would push live pinned sectors
+    ///   into the final 8% completion-only headroom (`StorageFull`) so in-flight workflows can
+    ///   always complete/terminate and reclaim space instead of deadlocking.
+    /// - On the cold slow path when all 5 GC passes fail to reclaim enough space (or `max_entries`
+    ///   is reached) and `self.max_sectors < self.hard_max_sectors`, automatically doubles the
+    ///   backing `.flux.cas` segment via `IoDriver::grow_segment` (0 allocs on the hot path!).
+    pub fn put_blob_tracked_with_gc_priority<D, F>(
+        &mut self,
+        driver: &mut D,
+        pool: &mut DmaBufferPool,
+        payload: &[u8],
+        allow_headroom: bool,
         mut collect_live_pins: F,
     ) -> io::Result<(CasTicket, bool)>
     where
@@ -898,22 +1129,28 @@ impl Blake3CasArena {
             }) {
                 let _ = found.remove();
             }
-            Self::clear_sector_range_in_bitmap(
-                &mut self.pinned_bitmap,
-                existing_sec,
-                sectors_needed,
-                self.max_sectors,
-            );
+            self.clear_self_sector_range(existing_sec, sectors_needed);
         }
 
-        if sectors_needed > self.max_sectors {
+        if sectors_needed > self.hard_max_sectors {
             return Err(io::Error::new(
                 io::ErrorKind::StorageFull,
                 "CAS blob larger than entire CAS arena",
             ));
         }
 
-        let start_sector = if self.index.len() < self.max_entries
+        let reserved_headroom = if allow_headroom {
+            0
+        } else {
+            Self::reserved_completion_sectors(self.hard_max_sectors)
+        };
+        let admission_limit = self.hard_max_sectors.saturating_sub(reserved_headroom);
+        let fast_headroom_ok = allow_headroom
+            || self.max_sectors < self.hard_max_sectors
+            || self.bitmap_set_bits.saturating_add(sectors_needed) <= admission_limit;
+
+        let start_sector = if fast_headroom_ok
+            && self.index.len() < self.max_entries
             && Self::bitmap_range_all_free(
                 &self.pinned_bitmap,
                 self.next_sector,
@@ -921,15 +1158,9 @@ impl Blake3CasArena {
                 self.max_sectors,
             ) {
             self.next_sector
-        } else if self.index.len() < self.max_entries
+        } else if let Some(sec) = if fast_headroom_ok
+            && self.index.len() < self.max_entries
             && self.next_sector < self.max_sectors
-            && Self::find_free_sector_run_no_wrap(
-                &self.pinned_bitmap,
-                self.next_sector,
-                sectors_needed,
-                self.max_sectors,
-            )
-            .is_some()
         {
             Self::find_free_sector_run_no_wrap(
                 &self.pinned_bitmap,
@@ -937,12 +1168,16 @@ impl Blake3CasArena {
                 sectors_needed,
                 self.max_sectors,
             )
-            .unwrap()
+        } else {
+            None
+        } {
+            sec
         } else {
             let mut found_sec: Option<u64> = None;
             for gc_pass in 0..5usize {
                 self.pinned_bitmap.fill(0);
                 collect_live_pins(&mut self.pinned_bitmap, self.max_sectors, gc_pass);
+                self.bitmap_set_bits = Self::count_bitmap_bits(&self.pinned_bitmap);
                 let max_sec = self.max_sectors;
                 let bm = &self.pinned_bitmap;
                 let mut swept_sectors = 0u64;
@@ -957,7 +1192,11 @@ impl Blake3CasArena {
                 self.reclaimed_sectors += swept_sectors;
                 self.wrap_count += 1;
 
-                if self.index.len() < self.max_entries {
+                let gc_headroom_ok = allow_headroom
+                    || self.max_sectors < self.hard_max_sectors
+                    || self.bitmap_set_bits.saturating_add(sectors_needed) <= admission_limit;
+
+                if gc_headroom_ok && self.index.len() < self.max_entries {
                     let cursor = if self.next_sector >= self.max_sectors {
                         0
                     } else {
@@ -974,8 +1213,38 @@ impl Blake3CasArena {
                     }
                 }
             }
+            if found_sec.is_none() && self.max_sectors < self.hard_max_sectors {
+                let old_max_sectors = self.max_sectors;
+                let min_target = old_max_sectors.saturating_add(sectors_needed);
+                let new_max_sectors = self.grow_arena_to(driver, min_target)?;
+                let post_grow_headroom_ok = allow_headroom
+                    || new_max_sectors < self.hard_max_sectors
+                    || self.bitmap_set_bits.saturating_add(sectors_needed) <= admission_limit;
+                if post_grow_headroom_ok && self.index.len() < self.max_entries {
+                    found_sec = if old_max_sectors.saturating_add(sectors_needed) <= new_max_sectors
+                    {
+                        Some(old_max_sectors)
+                    } else {
+                        Self::find_free_sector_run(
+                            &self.pinned_bitmap,
+                            0,
+                            sectors_needed,
+                            new_max_sectors,
+                        )
+                    };
+                }
+            }
             match found_sec {
                 Some(sec) => sec,
+                None if !allow_headroom
+                    && self.max_sectors >= self.hard_max_sectors
+                    && self.bitmap_set_bits.saturating_add(sectors_needed) > admission_limit =>
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::StorageFull,
+                        "CAS arena admission headroom reserved for in-flight completions",
+                    ));
+                }
                 None if self.index.len() >= self.max_entries => {
                     return Err(io::Error::new(
                         io::ErrorKind::OutOfMemory,
@@ -1031,15 +1300,13 @@ impl Blake3CasArena {
                 }
                 keep
             });
+            if overlap_swept > 0 {
+                self.bitmap_set_bits = Self::count_bitmap_bits(&self.pinned_bitmap);
+            }
         }
         self.reclaimed_sectors += overlap_swept;
 
-        Self::mark_sector_range_in_bitmap(
-            &mut self.pinned_bitmap,
-            start_sector,
-            sectors_needed,
-            self.max_sectors,
-        );
+        self.mark_self_sector_range(start_sector, sectors_needed);
         self.next_sector = if new_end >= self.max_sectors { 0 } else { new_end };
         self.physical_bytes_written += sectors_needed * (SECTOR_SIZE as u64);
         self.index.insert_unique(
@@ -1056,6 +1323,8 @@ impl Blake3CasArena {
             },
             |e| CasIndexEntry::short_hash(&e.blake3_256),
         );
+        // A payload is read back soon after it is written: by the worker it is addressed to.
+        self.read_cache.insert(&digest, payload);
 
         Ok((
             CasTicket {
@@ -1110,12 +1379,7 @@ impl Blake3CasArena {
             }) {
                 let _ = found.remove();
             }
-            Self::clear_sector_range_in_bitmap(
-                &mut self.pinned_bitmap,
-                existing_sec,
-                sectors_needed,
-                self.max_sectors,
-            );
+            self.clear_self_sector_range(existing_sec, sectors_needed);
         }
 
         if self.index.len() >= self.max_entries {
@@ -1162,22 +1426,22 @@ impl Blake3CasArena {
         {
             let max_sec = self.max_sectors;
             let bm = &mut self.pinned_bitmap;
+            let mut cleared_any = false;
             self.index.retain(|e| {
                 let e_secs = e.byte_len.div_ceil(SECTOR_SIZE as u64).max(1);
                 let e_end = e.start_sector + e_secs;
                 let keep = !(e.start_sector < new_end && start_sector < e_end);
                 if !keep {
+                    cleared_any = true;
                     Self::clear_sector_range_in_bitmap(bm, e.start_sector, e_secs, max_sec);
                 }
                 keep
             });
+            if cleared_any {
+                self.bitmap_set_bits = Self::count_bitmap_bits(&self.pinned_bitmap);
+            }
         }
-        Self::mark_sector_range_in_bitmap(
-            &mut self.pinned_bitmap,
-            start_sector,
-            sectors_needed,
-            self.max_sectors,
-        );
+        self.mark_self_sector_range(start_sector, sectors_needed);
         self.next_sector += sectors_needed;
         self.physical_bytes_written += sectors_needed * (SECTOR_SIZE as u64);
         self.index.insert_unique(
@@ -1194,6 +1458,8 @@ impl Blake3CasArena {
             },
             |e| CasIndexEntry::short_hash(&e.blake3_256),
         );
+        // A payload is read back soon after it is written: by the worker it is addressed to.
+        self.read_cache.insert(&digest, payload);
 
         Ok((
             CasTicket {
@@ -1295,10 +1561,14 @@ impl Blake3CasArena {
             ));
         };
         if new_end > self.max_sectors {
-            return Err(io::Error::new(
-                io::ErrorKind::StorageFull,
-                "replicated CAS sector out of bounds",
-            ));
+            if new_end <= self.hard_max_sectors {
+                self.grow_arena_to(driver, new_end)?;
+            } else {
+                return Err(io::Error::new(
+                    io::ErrorKind::StorageFull,
+                    "replicated CAS sector out of bounds",
+                ));
+            }
         }
         let byte_offset = start_sector
             .checked_mul(SECTOR_SIZE as u64)
@@ -1325,12 +1595,7 @@ impl Blake3CasArena {
             let e_secs = old_entry.byte_len.div_ceil(SECTOR_SIZE as u64).max(1);
             overwrote_prior = true;
             swept_sectors += e_secs;
-            Self::clear_sector_range_in_bitmap(
-                &mut self.pinned_bitmap,
-                old_entry.start_sector,
-                e_secs,
-                self.max_sectors,
-            );
+            self.clear_self_sector_range(old_entry.start_sector, e_secs);
         }
         if self.has_legacy_zero_overlap
             || !Self::bitmap_range_all_free(
@@ -1342,17 +1607,22 @@ impl Blake3CasArena {
         {
             let max_sec = self.max_sectors;
             let bm = &mut self.pinned_bitmap;
+            let mut cleared_any = false;
             self.index.retain(|e| {
                 let e_secs = e.byte_len.div_ceil(SECTOR_SIZE as u64).max(1);
                 let e_end = e.start_sector + e_secs;
                 let keep = !(e.start_sector < new_end && start_sector < e_end);
                 if !keep {
                     overwrote_prior = true;
+                    cleared_any = true;
                     swept_sectors += e_secs;
                     Self::clear_sector_range_in_bitmap(bm, e.start_sector, e_secs, max_sec);
                 }
                 keep
             });
+            if cleared_any {
+                self.bitmap_set_bits = Self::count_bitmap_bits(&self.pinned_bitmap);
+            }
         }
         self.reclaimed_sectors += swept_sectors;
         let wrapped_after_full = had_nonzero_before
@@ -1363,17 +1633,21 @@ impl Blake3CasArena {
             self.wrap_count += 1;
         }
         if self.index.len() >= self.max_entries {
-            return Err(io::Error::new(
-                io::ErrorKind::OutOfMemory,
-                "replicated CAS index capacity exhausted",
-            ));
+            if self.max_sectors < self.hard_max_sectors {
+                let target = self
+                    .max_sectors
+                    .saturating_mul(2)
+                    .min(self.hard_max_sectors);
+                self.grow_arena_to(driver, target)?;
+            }
+            if self.index.len() >= self.max_entries {
+                return Err(io::Error::new(
+                    io::ErrorKind::OutOfMemory,
+                    "replicated CAS index capacity exhausted",
+                ));
+            }
         }
-        Self::mark_sector_range_in_bitmap(
-            &mut self.pinned_bitmap,
-            start_sector,
-            sectors_needed,
-            self.max_sectors,
-        );
+        self.mark_self_sector_range(start_sector, sectors_needed);
         self.next_sector = if overwrote_prior || wrapped_after_full {
             if new_end >= self.max_sectors {
                 0
@@ -1483,12 +1757,7 @@ impl Blake3CasArena {
             }
         }
         if highest_nonzero_end > 0 {
-            Self::mark_sector_range_in_bitmap(
-                &mut self.pinned_bitmap,
-                0,
-                highest_nonzero_end,
-                self.max_sectors,
-            );
+            self.mark_self_sector_range(0, highest_nonzero_end);
         }
         self.next_sector = self.next_sector.max(highest_nonzero_end);
         Ok(())
@@ -1535,13 +1804,19 @@ impl Blake3CasArena {
         }
 
         let hash64 = CasIndexEntry::short_hash(&ticket.blake3_256);
-        let start_sector = self
+        let indexed_sector = self
             .index
             .find(hash64, |e| {
                 e.blake3_256 == ticket.blake3_256 && e.byte_len == ticket.byte_len as u64
             })
-            .map(|e| e.start_sector)
-            .unwrap_or(ticket.start_sector as u64);
+            .map(|e| e.start_sector);
+        // Memory answers only for a blob the index still holds: one whose sectors were
+        // reclaimed must fail here exactly as it would on the device.
+        let cacheable = indexed_sector.is_some();
+        if cacheable && self.read_cache.read_into(&ticket.blake3_256, out_buf) {
+            return Ok(());
+        }
+        let start_sector = indexed_sector.unwrap_or(ticket.start_sector as u64);
 
         let sectors_needed = out_buf.len().div_ceil(SECTOR_SIZE).max(1) as u64;
         if self
@@ -1555,6 +1830,9 @@ impl Blake3CasArena {
                     && e.start_sector == start_sector
             }) {
                 existing.verified_on_disk = true;
+            }
+            if cacheable {
+                self.read_cache.insert(&ticket.blake3_256, out_buf);
             }
             return Ok(());
         }
@@ -1578,12 +1856,7 @@ impl Blake3CasArena {
                     && *blake3::hash(out_buf).as_bytes() == ticket.blake3_256
                 {
                     self.next_sector = self.next_sector.max(cand_sec + sectors_needed);
-                    Self::mark_sector_range_in_bitmap(
-                        &mut self.pinned_bitmap,
-                        cand_sec,
-                        sectors_needed,
-                        self.max_sectors,
-                    );
+                    self.mark_self_sector_range(cand_sec, sectors_needed);
                     if let Some(existing) = self.index.find_mut(hash64, |e| {
                         e.blake3_256 == ticket.blake3_256 && e.byte_len == ticket.byte_len as u64
                     }) {

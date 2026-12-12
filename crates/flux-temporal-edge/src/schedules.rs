@@ -45,6 +45,10 @@ pub const SCHEDULES_FILENAME: &str = "flux.schedules.json";
 pub const SCHEDULES_DB_FILENAME: &str = "flux.schedules.db";
 pub const DEFAULT_MAX_SCHEDULES_PER_NAMESPACE: usize = 100_000;
 const MAX_TICK_DISPATCH_BATCH: usize = 256;
+const SCHEDULE_TICK_INTERVAL: Duration = Duration::from_millis(100);
+/// Schedule starts kept in flight at once. Enough to fill a shard's commit batch several
+/// times a tick, few enough that a burst of schedules cannot crowd out client requests.
+const SCHEDULE_DISPATCH_CONCURRENCY: usize = 32;
 const MAX_RECENT_RUNS: usize = 15;
 const MAX_RETRY_BACKOFF_MS: u64 = 60_000;
 /// Temporal's defaults for `SchedulePolicies.catchup_window`.
@@ -2692,6 +2696,33 @@ fn encode_schedule_input_json(raw: &str) -> Result<Option<Payloads>, String> {
     Ok(Some(Payloads::from_single_bytes(bytes)))
 }
 
+/// Runs `work` for every item with at most `limit` of them in flight, and returns when all
+/// have finished. A panic in one is raised here, as it would be had the work run inline.
+async fn run_bounded<T, F, Fut>(items: Vec<T>, limit: usize, mut work: F)
+where
+    F: FnMut(T) -> Fut,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    let mut in_flight = tokio::task::JoinSet::new();
+    for item in items {
+        if in_flight.len() >= limit.max(1) {
+            resume_panic(in_flight.join_next().await);
+        }
+        in_flight.spawn(work(item));
+    }
+    while let Some(joined) = in_flight.join_next().await {
+        resume_panic(Some(joined));
+    }
+}
+
+fn resume_panic(joined: Option<Result<(), tokio::task::JoinError>>) {
+    if let Some(Err(e)) = joined {
+        if e.is_panic() {
+            std::panic::resume_unwind(e.into_panic());
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct ScheduleEngine {
     inner: Arc<ScheduleInner>,
@@ -2856,7 +2887,7 @@ impl ScheduleEngine {
                         let _ = bg_eng.inner.apply_follower_snapshot(ver, &snap);
                     }
                 }
-                let mut ticker = tokio::time::interval(Duration::from_millis(100));
+                let mut ticker = tokio::time::interval(SCHEDULE_TICK_INTERVAL);
                 ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 loop {
                     ticker.tick().await;
@@ -3011,325 +3042,348 @@ impl ScheduleEngine {
         Ok((page, total))
     }
 
+    /// Starts what is due. A burst of schedules due at the same instant is worked off within
+    /// the tick it falls in, one batch after another, rather than one batch per tick; the tick
+    /// interval bounds this so that the caller's leadership check is never more than a tick old.
     async fn tick_due_schedules(&self) {
-        if self.inner.check_healthy_store().is_err() {
-            return;
+        let tick_started = tokio::time::Instant::now();
+        loop {
+            if self.inner.check_healthy_store().is_err() {
+                return;
+            }
+            let now = vis_now_ms();
+            let due_list = self.collect_due_batch(now);
+            let batch_was_full = due_list.len() >= MAX_TICK_DISPATCH_BATCH;
+            self.dispatch_due_batch(due_list, now).await;
+            if !batch_was_full || tick_started.elapsed() >= SCHEDULE_TICK_INTERVAL {
+                return;
+            }
         }
-        let now = vis_now_ms();
-        let due_list: Vec<ScheduleItem> = {
-            let guard = self.inner.state.read().unwrap_or_else(|e| e.into_inner());
-            let upper = match now.checked_add(1) {
-                Some(next) => Bound::Excluded((next, String::new(), String::new())),
-                None => Bound::Unbounded,
-            };
-            let mut seen: HashSet<(String, String)> = HashSet::new();
-            let mut out: Vec<ScheduleItem> = Vec::new();
+    }
 
-            // 1. O(K log N) range scan over `due_index` (zero work when idle!).
-            for (_, ns, sid) in guard.due_index.range((Bound::Unbounded, upper.clone())) {
+    fn collect_due_batch(&self, now: u64) -> Vec<ScheduleItem> {
+        let guard = self.inner.state.read().unwrap_or_else(|e| e.into_inner());
+        let upper = match now.checked_add(1) {
+            Some(next) => Bound::Excluded((next, String::new(), String::new())),
+            None => Bound::Unbounded,
+        };
+        let mut seen: HashSet<(String, String)> = HashSet::new();
+        let mut out: Vec<ScheduleItem> = Vec::new();
+
+        // 1. O(K log N) range scan over `due_index` (zero work when idle!).
+        for (_, ns, sid) in guard.due_index.range((Bound::Unbounded, upper.clone())) {
+            if out.len() >= MAX_TICK_DISPATCH_BATCH {
+                break;
+            }
+            let key = (ns.clone(), sid.clone());
+            if let Some(item) = guard.by_key.get(&key) {
+                if seen.insert(key) {
+                    out.push(item.clone());
+                }
+            }
+        }
+
+        // 2. O(K log N) range scan over `buffered_index` for pending buffered starts.
+        if out.len() < MAX_TICK_DISPATCH_BATCH && !guard.buffered_index.is_empty() {
+            let chk = self
+                .inner
+                .last_buffered_check_ms
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            for (_, ns, sid) in guard.buffered_index.range((Bound::Unbounded, upper)) {
                 if out.len() >= MAX_TICK_DISPATCH_BATCH {
                     break;
                 }
                 let key = (ns.clone(), sid.clone());
+                if seen.contains(&key) {
+                    continue;
+                }
                 if let Some(item) = guard.by_key.get(&key) {
+                    // Skip throttled buffered-only items so they don't consume batch slots.
+                    let throttled = !is_due(item, now)
+                        && chk
+                            .get(&key)
+                            .is_some_and(|&prev| now.saturating_sub(prev) < 250);
+                    if throttled {
+                        continue;
+                    }
                     if seen.insert(key) {
                         out.push(item.clone());
                     }
                 }
             }
-
-            // 2. O(K log N) range scan over `buffered_index` for pending buffered starts.
-            if out.len() < MAX_TICK_DISPATCH_BATCH && !guard.buffered_index.is_empty() {
-                let chk = self
-                    .inner
-                    .last_buffered_check_ms
-                    .read()
-                    .unwrap_or_else(|e| e.into_inner());
-                for (_, ns, sid) in guard.buffered_index.range((Bound::Unbounded, upper)) {
-                    if out.len() >= MAX_TICK_DISPATCH_BATCH {
-                        break;
-                    }
-                    let key = (ns.clone(), sid.clone());
-                    if seen.contains(&key) {
-                        continue;
-                    }
-                    if let Some(item) = guard.by_key.get(&key) {
-                        // Skip throttled buffered-only items so they don't consume batch slots.
-                        let throttled = !is_due(item, now)
-                            && chk
-                                .get(&key)
-                                .is_some_and(|&prev| now.saturating_sub(prev) < 250);
-                        if throttled {
-                            continue;
-                        }
-                        if seen.insert(key) {
-                            out.push(item.clone());
-                        }
-                    }
-                }
-            }
-
-            out
-        };
-        if due_list.is_empty() {
-            return;
         }
-        for sched in due_list {
-            if let Some(&buf_ts) = sched.buffered_starts.first() {
-                let manual = sched.buffered_manual.contains(&buf_ts);
-                let out_of_actions = sched.limited_actions && sched.remaining_actions <= 0;
-                if !manual && (sched.paused || out_of_actions) {
-                    // A scheduled start whose turn comes while the schedule is paused or out
-                    // of actions is dropped. Triggers and backfills are not held back.
-                    let commit_res =
-                        self.inner
-                            .commit_update_one(&sched.namespace, &sched.schedule_id, |target_opt| {
-                                if let Some(target) = target_opt {
-                                    pop_buffered_start(target, buf_ts);
-                                    return Ok(((), true));
-                                }
-                                Ok(((), false))
-                            });
-                    if let Ok(((), Some(delta))) = commit_res {
-                        self.inner.replicate_delta_if_leader(delta).await;
-                    }
-                } else {
-                    let sched_key = (sched.namespace.clone(), sched.schedule_id.clone());
-                    let should_probe = is_due(&sched, now) || {
-                        let chk = self
+
+        out
+    }
+
+    /// Schedules share no state with each other, and each start waits for its own commit. In
+    /// flight together they share the shard's log flushes; one after another, a few thousand
+    /// schedules due at once took longer to start than their own interval.
+    async fn dispatch_due_batch(&self, due_list: Vec<ScheduleItem>, now: u64) {
+        run_bounded(due_list, SCHEDULE_DISPATCH_CONCURRENCY, |sched| {
+            let engine = self.clone();
+            async move { engine.dispatch_due_schedule(sched, now).await }
+        })
+        .await;
+    }
+
+    /// Brings one due schedule up to date: starts what it owes, or records why it did not.
+    async fn dispatch_due_schedule(&self, sched: ScheduleItem, now: u64) {
+        if let Some(&buf_ts) = sched.buffered_starts.first() {
+            let manual = sched.buffered_manual.contains(&buf_ts);
+            let out_of_actions = sched.limited_actions && sched.remaining_actions <= 0;
+            if !manual && (sched.paused || out_of_actions) {
+                // A scheduled start whose turn comes while the schedule is paused or out
+                // of actions is dropped. Triggers and backfills are not held back.
+                let commit_res =
+                    self.inner
+                        .commit_update_one(&sched.namespace, &sched.schedule_id, |target_opt| {
+                            if let Some(target) = target_opt {
+                                pop_buffered_start(target, buf_ts);
+                                return Ok(((), true));
+                            }
+                            Ok(((), false))
+                        });
+                if let Ok(((), Some(delta))) = commit_res {
+                    self.inner.replicate_delta_if_leader(delta).await;
+                }
+            } else {
+                let sched_key = (sched.namespace.clone(), sched.schedule_id.clone());
+                let should_probe = is_due(&sched, now) || {
+                    let chk = self
+                        .inner
+                        .last_buffered_check_ms
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner());
+                    chk.get(&sched_key)
+                        .is_none_or(|&prev| now.saturating_sub(prev) >= 250)
+                };
+                if should_probe {
+                    if self.inner.has_any_running_run(&sched).await {
+                        let mut chk = self
                             .inner
                             .last_buffered_check_ms
-                            .read()
+                            .write()
                             .unwrap_or_else(|e| e.into_inner());
-                        chk.get(&sched_key)
-                            .is_none_or(|&prev| now.saturating_sub(prev) >= 250)
-                    };
-                    if should_probe {
-                        if self.inner.has_any_running_run(&sched).await {
-                            let mut chk = self
-                                .inner
-                                .last_buffered_check_ms
-                                .write()
-                                .unwrap_or_else(|e| e.into_inner());
-                            if chk.len() >= 4096 {
-                                chk.clear();
-                            }
-                            chk.insert(sched_key, now);
-                        } else if let DispatchOutcome::Started(rec) =
-                            self.inner.dispatch_schedule_start(&sched, buf_ts).await
-                        {
-                            self.inner
-                                .last_buffered_check_ms
-                                .write()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .remove(&sched_key);
-                            let commit_res = self.inner.commit_update_one(
-                                &sched.namespace,
-                                &sched.schedule_id,
-                                |target_opt| {
-                                    if let Some(target) = target_opt {
-                                        pop_buffered_start(target, buf_ts);
-                                        target.last_run_at_ms = Some(buf_ts);
-                                        target.total_runs = target.total_runs.saturating_add(1);
-                                        if target.limited_actions && !manual {
-                                            target.remaining_actions =
-                                                (target.remaining_actions - 1).max(0);
-                                            if target.remaining_actions <= 0 {
-                                                target.next_run_at_ms = None;
-                                                target.next_nominal_at_ms = None;
-                                            }
-                                        }
-                                        target.recent_runs.insert(0, rec.clone());
-                                        target.recent_runs.truncate(MAX_RECENT_RUNS);
-                                        return Ok(((), true));
-                                    }
-                                    Ok(((), false))
-                                },
-                            );
-                            if let Ok(((), Some(delta))) = commit_res {
-                                self.inner.replicate_delta_if_leader(delta).await;
-                            }
+                        if chk.len() >= 4096 {
+                            chk.clear();
                         }
-                    }
-                }
-            }
-            if !is_due(&sched, now) {
-                continue;
-            }
-            let Some(scheduled_ms) = sched.next_run_at_ms else {
-                continue;
-            };
-            let nominal_ms = sched.next_nominal_at_ms.unwrap_or(scheduled_ms);
-            let wall_now = vis_now_ms();
-            if !produces_time(&sched, nominal_ms) {
-                let commit_res =
-                    self.inner
-                        .commit_update_one(&sched.namespace, &sched.schedule_id, |target_opt| {
-                            if let Some(target) = target_opt {
-                                if target.next_run_at_ms == Some(scheduled_ms) {
-                                    set_next_run(target, wall_now);
-                                    return Ok(((), true));
-                                }
-                            }
-                            Ok(((), false))
-                        });
-                if let Ok(((), Some(delta))) = commit_res {
-                    self.inner.replicate_delta_if_leader(delta).await;
-                }
-                continue;
-            }
-            if wall_now.saturating_sub(scheduled_ms) > catchup_window_ms(&sched) {
-                // Too late to be worth starting: count it and move on to the next time.
-                let commit_res =
-                    self.inner
-                        .commit_update_one(&sched.namespace, &sched.schedule_id, |target_opt| {
-                            if let Some(target) = target_opt {
-                                if target.next_run_at_ms == Some(scheduled_ms) {
-                                    target.missed_catchup_window =
-                                        target.missed_catchup_window.saturating_add(1);
-                                    target.retry_not_before_ms = None;
-                                    set_next_run(target, scheduled_ms.max(wall_now));
-                                    return Ok(((), true));
-                                }
-                            }
-                            Ok(((), false))
-                        });
-                if let Ok(((), Some(delta))) = commit_res {
-                    self.inner.replicate_delta_if_leader(delta).await;
-                }
-                continue;
-            }
-            match self
-                .inner
-                .dispatch_schedule_start_with_overlap(&sched, nominal_ms, 0)
-                .await
-            {
-                DispatchOutcome::Started(mut rec) => {
-                    rec.triggered_at_ms = scheduled_ms;
-                    let commit_res = self.inner.commit_update_one(
-                        &sched.namespace,
-                        &sched.schedule_id,
-                        |target_opt| {
-                            if let Some(target) = target_opt {
-                                // Guard against duplicate advancement if mutated concurrently.
-                                if target.next_run_at_ms == Some(scheduled_ms) {
-                                    target.last_run_at_ms = Some(scheduled_ms);
+                        chk.insert(sched_key, now);
+                    } else if let DispatchOutcome::Started(rec) =
+                        self.inner.dispatch_schedule_start(&sched, buf_ts).await
+                    {
+                        self.inner
+                            .last_buffered_check_ms
+                            .write()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .remove(&sched_key);
+                        let commit_res = self.inner.commit_update_one(
+                            &sched.namespace,
+                            &sched.schedule_id,
+                            |target_opt| {
+                                if let Some(target) = target_opt {
+                                    pop_buffered_start(target, buf_ts);
+                                    target.last_run_at_ms = Some(buf_ts);
                                     target.total_runs = target.total_runs.saturating_add(1);
-                                    if target.limited_actions {
+                                    if target.limited_actions && !manual {
                                         target.remaining_actions =
                                             (target.remaining_actions - 1).max(0);
+                                        if target.remaining_actions <= 0 {
+                                            target.next_run_at_ms = None;
+                                            target.next_nominal_at_ms = None;
+                                        }
                                     }
                                     target.recent_runs.insert(0, rec.clone());
                                     target.recent_runs.truncate(MAX_RECENT_RUNS);
-                                    target.consecutive_failures = 0;
-                                    target.retry_not_before_ms = None;
-                                    target.last_error = None;
-                                    set_next_run(target, scheduled_ms.max(wall_now));
                                     return Ok(((), true));
                                 }
-                            }
-                            Ok(((), false))
-                        },
-                    );
-                    if let Ok(((), Some(delta))) = commit_res {
-                        self.inner.replicate_delta_if_leader(delta).await;
-                        self.inner.visibility.broadcast_raw_sse(
-                            serde_json::json!({
-                                "kind": "schedule_triggered",
-                                "schedule_id": sched.schedule_id,
-                                "namespace": sched.namespace,
-                                "workflow_id": rec.workflow_id,
-                                "run_id": rec.run_id,
-                                "timestamp_ms": scheduled_ms,
-                                "ts_ms": wall_now,
-                            })
-                            .to_string(),
+                                Ok(((), false))
+                            },
                         );
+                        if let Ok(((), Some(delta))) = commit_res {
+                            self.inner.replicate_delta_if_leader(delta).await;
+                        }
                     }
                 }
-                DispatchOutcome::SkippedOverlap => {
-                    let commit_res = self.inner.commit_update_one(
-                        &sched.namespace,
-                        &sched.schedule_id,
-                        |target_opt| {
-                            if let Some(target) = target_opt {
-                                if target.next_run_at_ms == Some(scheduled_ms) {
-                                    target.overlap_skipped =
-                                        target.overlap_skipped.saturating_add(1);
-                                    set_next_run(target, scheduled_ms.max(wall_now));
-                                    return Ok(((), true));
-                                }
-                            }
-                            Ok(((), false))
-                        },
-                    );
-                    if let Ok(((), Some(delta))) = commit_res {
-                        self.inner.replicate_delta_if_leader(delta).await;
-                    }
-                }
-                DispatchOutcome::BufferedOverlap => {
-                    let commit_res = self.inner.commit_update_one(
-                        &sched.namespace,
-                        &sched.schedule_id,
-                        |target_opt| {
-                            if let Some(target) = target_opt {
-                                if target.next_run_at_ms == Some(scheduled_ms) {
-                                    let cap = if target.overlap_policy == 3 { 100 } else { 1 };
-                                    push_buffered_start(target, nominal_ms, false, cap);
-                                    set_next_run(target, scheduled_ms.max(wall_now));
-                                    return Ok(((), true));
-                                }
-                            }
-                            Ok(((), false))
-                        },
-                    );
-                    if let Ok(((), Some(delta))) = commit_res {
-                        self.inner.replicate_delta_if_leader(delta).await;
-                    }
-                }
-                DispatchOutcome::TransientError(err_msg) => {
-                    // Keep `next_run_at_ms = Some(scheduled_ms)` so daily/cron runs are NEVER skipped (`codex 16`)!
-                    let commit_res = self.inner.commit_update_one(
-                        &sched.namespace,
-                        &sched.schedule_id,
-                        |target_opt| {
-                            if let Some(target) = target_opt {
-                                let next_fail = target.consecutive_failures.saturating_add(1);
-                                let shift = (next_fail.saturating_sub(1)).min(6);
-                                let backoff_ms = (200u64 << shift).min(MAX_RETRY_BACKOFF_MS);
-                                target.consecutive_failures = next_fail;
-                                target.retry_not_before_ms =
-                                    Some(wall_now.saturating_add(backoff_ms));
-                                target.last_error = Some(err_msg);
+            }
+        }
+        if !is_due(&sched, now) {
+            return;
+        }
+        let Some(scheduled_ms) = sched.next_run_at_ms else {
+            return;
+        };
+        let nominal_ms = sched.next_nominal_at_ms.unwrap_or(scheduled_ms);
+        let wall_now = vis_now_ms();
+        if !produces_time(&sched, nominal_ms) {
+            let commit_res =
+                self.inner
+                    .commit_update_one(&sched.namespace, &sched.schedule_id, |target_opt| {
+                        if let Some(target) = target_opt {
+                            if target.next_run_at_ms == Some(scheduled_ms) {
+                                set_next_run(target, wall_now);
                                 return Ok(((), true));
                             }
-                            Ok(((), false))
-                        },
-                    );
-                    if let Ok(((), Some(delta))) = commit_res {
-                        self.inner.replicate_delta_if_leader(delta).await;
-                    }
-                }
-                DispatchOutcome::PermanentReject(err_msg) => {
-                    // Permanent validation/permission error (e.g. payload cap shrunk): pause schedule & surface error.
-                    let commit_res = self.inner.commit_update_one(
-                        &sched.namespace,
-                        &sched.schedule_id,
-                        |target_opt| {
-                            if let Some(target) = target_opt {
-                                target.paused = true;
-                                target.next_run_at_ms = None;
-                                target.next_nominal_at_ms = None;
+                        }
+                        Ok(((), false))
+                    });
+            if let Ok(((), Some(delta))) = commit_res {
+                self.inner.replicate_delta_if_leader(delta).await;
+            }
+            return;
+        }
+        if wall_now.saturating_sub(scheduled_ms) > catchup_window_ms(&sched) {
+            // Too late to be worth starting: count it and move on to the next time.
+            let commit_res =
+                self.inner
+                    .commit_update_one(&sched.namespace, &sched.schedule_id, |target_opt| {
+                        if let Some(target) = target_opt {
+                            if target.next_run_at_ms == Some(scheduled_ms) {
+                                target.missed_catchup_window =
+                                    target.missed_catchup_window.saturating_add(1);
                                 target.retry_not_before_ms = None;
-                                target.last_error = Some(err_msg);
+                                set_next_run(target, scheduled_ms.max(wall_now));
                                 return Ok(((), true));
                             }
-                            Ok(((), false))
-                        },
+                        }
+                        Ok(((), false))
+                    });
+            if let Ok(((), Some(delta))) = commit_res {
+                self.inner.replicate_delta_if_leader(delta).await;
+            }
+            return;
+        }
+        match self
+            .inner
+            .dispatch_schedule_start_with_overlap(&sched, nominal_ms, 0)
+            .await
+        {
+            DispatchOutcome::Started(mut rec) => {
+                rec.triggered_at_ms = scheduled_ms;
+                let commit_res = self.inner.commit_update_one(
+                    &sched.namespace,
+                    &sched.schedule_id,
+                    |target_opt| {
+                        if let Some(target) = target_opt {
+                            // Guard against duplicate advancement if mutated concurrently.
+                            if target.next_run_at_ms == Some(scheduled_ms) {
+                                target.last_run_at_ms = Some(scheduled_ms);
+                                target.total_runs = target.total_runs.saturating_add(1);
+                                if target.limited_actions {
+                                    target.remaining_actions =
+                                        (target.remaining_actions - 1).max(0);
+                                }
+                                target.recent_runs.insert(0, rec.clone());
+                                target.recent_runs.truncate(MAX_RECENT_RUNS);
+                                target.consecutive_failures = 0;
+                                target.retry_not_before_ms = None;
+                                target.last_error = None;
+                                set_next_run(target, scheduled_ms.max(wall_now));
+                                return Ok(((), true));
+                            }
+                        }
+                        Ok(((), false))
+                    },
+                );
+                if let Ok(((), Some(delta))) = commit_res {
+                    self.inner.replicate_delta_if_leader(delta).await;
+                    self.inner.visibility.broadcast_raw_sse(
+                        serde_json::json!({
+                            "kind": "schedule_triggered",
+                            "schedule_id": sched.schedule_id,
+                            "namespace": sched.namespace,
+                            "workflow_id": rec.workflow_id,
+                            "run_id": rec.run_id,
+                            "timestamp_ms": scheduled_ms,
+                            "ts_ms": wall_now,
+                        })
+                        .to_string(),
                     );
-                    if let Ok(((), Some(delta))) = commit_res {
-                        self.inner.replicate_delta_if_leader(delta).await;
-                    }
+                }
+            }
+            DispatchOutcome::SkippedOverlap => {
+                let commit_res = self.inner.commit_update_one(
+                    &sched.namespace,
+                    &sched.schedule_id,
+                    |target_opt| {
+                        if let Some(target) = target_opt {
+                            if target.next_run_at_ms == Some(scheduled_ms) {
+                                target.overlap_skipped =
+                                    target.overlap_skipped.saturating_add(1);
+                                set_next_run(target, scheduled_ms.max(wall_now));
+                                return Ok(((), true));
+                            }
+                        }
+                        Ok(((), false))
+                    },
+                );
+                if let Ok(((), Some(delta))) = commit_res {
+                    self.inner.replicate_delta_if_leader(delta).await;
+                }
+            }
+            DispatchOutcome::BufferedOverlap => {
+                let commit_res = self.inner.commit_update_one(
+                    &sched.namespace,
+                    &sched.schedule_id,
+                    |target_opt| {
+                        if let Some(target) = target_opt {
+                            if target.next_run_at_ms == Some(scheduled_ms) {
+                                let cap = if target.overlap_policy == 3 { 100 } else { 1 };
+                                push_buffered_start(target, nominal_ms, false, cap);
+                                set_next_run(target, scheduled_ms.max(wall_now));
+                                return Ok(((), true));
+                            }
+                        }
+                        Ok(((), false))
+                    },
+                );
+                if let Ok(((), Some(delta))) = commit_res {
+                    self.inner.replicate_delta_if_leader(delta).await;
+                }
+            }
+            DispatchOutcome::TransientError(err_msg) => {
+                // Keep `next_run_at_ms = Some(scheduled_ms)` so daily/cron runs are NEVER skipped (`codex 16`)!
+                let commit_res = self.inner.commit_update_one(
+                    &sched.namespace,
+                    &sched.schedule_id,
+                    |target_opt| {
+                        if let Some(target) = target_opt {
+                            let next_fail = target.consecutive_failures.saturating_add(1);
+                            let shift = (next_fail.saturating_sub(1)).min(6);
+                            let backoff_ms = (200u64 << shift).min(MAX_RETRY_BACKOFF_MS);
+                            target.consecutive_failures = next_fail;
+                            target.retry_not_before_ms =
+                                Some(wall_now.saturating_add(backoff_ms));
+                            target.last_error = Some(err_msg);
+                            return Ok(((), true));
+                        }
+                        Ok(((), false))
+                    },
+                );
+                if let Ok(((), Some(delta))) = commit_res {
+                    self.inner.replicate_delta_if_leader(delta).await;
+                }
+            }
+            DispatchOutcome::PermanentReject(err_msg) => {
+                // Permanent validation/permission error (e.g. payload cap shrunk): pause schedule & surface error.
+                let commit_res = self.inner.commit_update_one(
+                    &sched.namespace,
+                    &sched.schedule_id,
+                    |target_opt| {
+                        if let Some(target) = target_opt {
+                            target.paused = true;
+                            target.next_run_at_ms = None;
+                            target.next_nominal_at_ms = None;
+                            target.retry_not_before_ms = None;
+                            target.last_error = Some(err_msg);
+                            return Ok(((), true));
+                        }
+                        Ok(((), false))
+                    },
+                );
+                if let Ok(((), Some(delta))) = commit_res {
+                    self.inner.replicate_delta_if_leader(delta).await;
                 }
             }
         }
@@ -4287,6 +4341,53 @@ impl ScheduleEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Dispatching a tick's schedules one after another made each wait for the commit of the
+    /// one before it. The dispatcher must keep several in flight, and never more than its limit.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn bounded_dispatch_runs_work_concurrently_up_to_its_limit() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        const LIMIT: usize = 8;
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let finished = Arc::new(AtomicUsize::new(0));
+        // Every item waits here until `LIMIT` of them are in flight at once, so the test
+        // passes only if the dispatcher really does overlap them.
+        let all_in = Arc::new(tokio::sync::Barrier::new(LIMIT));
+
+        let items: Vec<usize> = (0..LIMIT * 5).collect();
+        tokio::time::timeout(
+            Duration::from_secs(20),
+            run_bounded(items, LIMIT, |_| {
+                let (in_flight, peak, finished, all_in) =
+                    (in_flight.clone(), peak.clone(), finished.clone(), all_in.clone());
+                async move {
+                    let now = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(now, Ordering::SeqCst);
+                    all_in.wait().await;
+                    in_flight.fetch_sub(1, Ordering::SeqCst);
+                    finished.fetch_add(1, Ordering::SeqCst);
+                }
+            }),
+        )
+        .await
+        .expect("work that needs company to finish was run one item at a time");
+
+        assert_eq!(finished.load(Ordering::SeqCst), LIMIT * 5);
+        assert_eq!(peak.load(Ordering::SeqCst), LIMIT);
+    }
+
+    #[tokio::test]
+    #[should_panic(expected = "dispatch failed")]
+    async fn bounded_dispatch_raises_a_panic_from_its_work() {
+        run_bounded(vec![1, 2, 3], 2, |n| async move {
+            if n == 2 {
+                panic!("dispatch failed");
+            }
+        })
+        .await;
+    }
 
     #[test]
     fn interval_and_cron_spec_parsing_timezones_and_impossible_dates() {

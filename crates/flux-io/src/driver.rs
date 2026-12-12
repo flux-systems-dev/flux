@@ -7,6 +7,7 @@ use crate::arena::{DmaBufferPool, SECTOR_SIZE};
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use crate::arena::DmaPage4K;
 use std::collections::VecDeque;
+use std::fs::File;
 use std::io;
 use std::path::Path;
 
@@ -30,13 +31,67 @@ pub enum DurabilityMode {
     DirectNoCacheOnly,
 }
 
+impl DurabilityMode {
+    /// Brings a buffered file next to the log (the metadata journal) to the durability this mode
+    /// gives log sectors, so one commit never pays a stronger barrier for one file than the other.
+    pub fn sync_file(self, file: &File) -> io::Result<()> {
+        match self {
+            Self::StrictFua => file.sync_data(),
+            Self::DirectNoCacheOnly => hand_file_to_device(file),
+        }
+    }
+}
+
+/// `fsync(2)` on macOS writes the file's dirty pages to the drive without waiting for the drive
+/// to empty its write cache, which is what an `F_NOCACHE` sector write gives the log.
+/// `File::sync_data` would issue `F_FULLFSYNC` instead.
+#[cfg(target_os = "macos")]
+fn hand_file_to_device(file: &File) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    // SAFETY: `file` keeps the descriptor open for the whole call.
+    if unsafe { libc::fsync(file.as_raw_fd()) } == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Elsewhere `fdatasync` is the weakest call that reaches the device at all.
+#[cfg(not(target_os = "macos"))]
+fn hand_file_to_device(file: &File) -> io::Result<()> {
+    file.sync_data()
+}
+
 /// Compile-time monomorphized storage I/O driver owned by a single shard core.
 ///
 /// Designed for zero heap allocations on `submit_*` and `poll_completions`.
 pub trait IoDriver {
+    /// What this driver's durable writes survive. Strict unless a backend says otherwise.
+    fn durability(&self) -> DurabilityMode {
+        DurabilityMode::StrictFua
+    }
+
     /// Open or create a pre-allocated segment file of `size_bytes` (must be a multiple of 4096)
-    /// and register it in a fixed `FileSlot`.
+    /// and register it in a fixed `FileSlot`. Refuses to shrink an existing larger segment.
     fn open_segment(&mut self, path: &Path, size_bytes: u64) -> io::Result<FileSlot>;
+
+    /// Open or create a growable segment file of at least `min_size_bytes` (must be a multiple of
+    /// 4096) without truncating if the existing file is already larger, returning `(slot, actual_bytes)`.
+    fn open_segment_at_least(
+        &mut self,
+        path: &Path,
+        min_size_bytes: u64,
+    ) -> io::Result<(FileSlot, u64)> {
+        let slot = self.open_segment(path, min_size_bytes)?;
+        let len = self.segment_len(slot)?;
+        Ok((slot, len.max(min_size_bytes)))
+    }
+
+    /// Return the current byte length of an opened segment file (`file`).
+    fn segment_len(&self, file: FileSlot) -> io::Result<u64>;
+
+    /// Extend an already-opened segment file in-place to `new_size_bytes` (must be a multiple of
+    /// 4096 and `>=` its current length), preserving `file`'s `FileSlot` registration.
+    fn grow_segment(&mut self, file: FileSlot, new_size_bytes: u64) -> io::Result<()>;
 
     /// Register the shard's `DmaBufferPool` pages with the kernel (`IORING_REGISTER_BUFFERS` on Linux).
     fn register_dma_pool(&mut self, pool: &DmaBufferPool) -> io::Result<()>;
@@ -650,10 +705,13 @@ impl SimDriver {
         });
         pos.map(|idx| self.faults.swap_remove(idx))
     }
-}
 
-impl IoDriver for SimDriver {
-    fn open_segment(&mut self, path: &Path, size_bytes: u64) -> io::Result<FileSlot> {
+    fn open_segment_inner(
+        &mut self,
+        path: &Path,
+        size_bytes: u64,
+        allow_larger: bool,
+    ) -> io::Result<(FileSlot, u64)> {
         assert_eq!(
             size_bytes % (SECTOR_SIZE as u64),
             0,
@@ -667,7 +725,7 @@ impl IoDriver for SimDriver {
             .find(|(_, f)| f.name == name)
         {
             let needed = (size_bytes / SECTOR_SIZE as u64) as usize;
-            if existing.sectors.len() > needed {
+            if existing.sectors.len() > needed && !allow_larger {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     format!(
@@ -685,13 +743,62 @@ impl IoDriver for SimDriver {
                     .volatile_dirty_words
                     .resize(needed.div_ceil(64), 0u64);
             }
-            return Ok(FileSlot(idx as u16));
+            let actual_bytes = (existing.sectors.len() as u64) * (SECTOR_SIZE as u64);
+            return Ok((FileSlot(idx as u16), actual_bytes));
         }
 
         let num_sectors = (size_bytes / SECTOR_SIZE as u64) as usize;
         let slot = FileSlot(self.files.len() as u16);
         self.files.push(SimFile::new(name, num_sectors));
-        Ok(slot)
+        Ok((slot, size_bytes))
+    }
+}
+
+impl IoDriver for SimDriver {
+    fn open_segment(&mut self, path: &Path, size_bytes: u64) -> io::Result<FileSlot> {
+        self.open_segment_inner(path, size_bytes, false).map(|(slot, _)| slot)
+    }
+
+    fn open_segment_at_least(
+        &mut self,
+        path: &Path,
+        min_size_bytes: u64,
+    ) -> io::Result<(FileSlot, u64)> {
+        self.open_segment_inner(path, min_size_bytes, true)
+    }
+
+    fn segment_len(&self, file: FileSlot) -> io::Result<u64> {
+        let f = self
+            .files
+            .get(file.0 as usize)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid FileSlot"))?;
+        Ok((f.sectors.len() as u64) * (SECTOR_SIZE as u64))
+    }
+
+    fn grow_segment(&mut self, file: FileSlot, new_size_bytes: u64) -> io::Result<()> {
+        if new_size_bytes == 0 || !new_size_bytes.is_multiple_of(SECTOR_SIZE as u64) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "grow_segment size must be a positive multiple of 4096",
+            ));
+        }
+        let f = self
+            .files
+            .get_mut(file.0 as usize)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid FileSlot"))?;
+        let new_sectors = (new_size_bytes / SECTOR_SIZE as u64) as usize;
+        if new_sectors < f.sectors.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "refusing to shrink simulated segment",
+            ));
+        }
+        if new_sectors > f.sectors.len() {
+            f.sectors.resize(new_sectors, [0u8; SECTOR_SIZE]);
+            f.volatile_sectors.resize(new_sectors, [0u8; SECTOR_SIZE]);
+            f.volatile_dirty_words.resize(new_sectors.div_ceil(64), 0u64);
+        }
+        Ok(())
     }
 
     fn register_dma_pool(&mut self, _pool: &DmaBufferPool) -> io::Result<()> {
@@ -845,6 +952,112 @@ impl DarwinDriver {
             durability,
         }
     }
+
+    fn open_segment_inner(
+        &mut self,
+        path: &Path,
+        size_bytes: u64,
+        allow_larger: bool,
+    ) -> io::Result<(FileSlot, u64)> {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+
+        assert_eq!(size_bytes % (SECTOR_SIZE as u64), 0);
+        let c_path = CString::new(path.as_os_str().as_bytes())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in path"))?;
+
+        // SAFETY: Valid CString path probed before `O_CREAT` so newly created directory entries are fsynced.
+        let existed_before = unsafe {
+            let mut pre_st: libc::stat = std::mem::zeroed();
+            libc::stat(c_path.as_ptr(), &mut pre_st) == 0
+        };
+
+        // SAFETY: Valid CString path opened RW.
+        let fd = unsafe { libc::open(c_path.as_ptr(), libc::O_CREAT | libc::O_RDWR, 0o644) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+
+        // Bypass macOS unified buffer cache (`F_NOCACHE`, macOS counterpart to `O_DIRECT`).
+        // SAFETY: Valid open fd.
+        let actual_size = unsafe {
+            if libc::fcntl(fd, libc::F_NOCACHE, 1) == -1 {
+                let err = io::Error::last_os_error();
+                let _ = libc::close(fd);
+                return Err(err);
+            }
+
+            let mut st: libc::stat = std::mem::zeroed();
+            if libc::fstat(fd, &mut st) == -1 {
+                let err = io::Error::last_os_error();
+                let _ = libc::close(fd);
+                return Err(err);
+            }
+            let cur_size = st.st_size.max(0) as u64;
+            if cur_size > size_bytes && !allow_larger {
+                let _ = libc::close(fd);
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "refusing destructive truncation of existing segment {:?}: on-disk bytes {} exceeds requested {}",
+                        path, cur_size, size_bytes
+                    ),
+                ));
+            }
+            let target_size = if cur_size > size_bytes {
+                cur_size.next_multiple_of(SECTOR_SIZE as u64)
+            } else {
+                size_bytes
+            };
+            if cur_size < target_size {
+                // Pre-allocate only the missing extent via `F_PREALLOCATE` + `ftruncate`
+                // so reopening an existing segment never allocates `+target_size` past EOF.
+                let mut store = libc::fstore_t {
+                    fst_flags: libc::F_ALLOCATECONTIG | libc::F_ALLOCATEALL,
+                    fst_posmode: libc::F_PEOFPOSMODE,
+                    fst_offset: 0,
+                    fst_length: (target_size - cur_size) as libc::off_t,
+                    fst_bytesalloc: 0,
+                };
+                if libc::fcntl(fd, libc::F_PREALLOCATE, &mut store) == -1 {
+                    store.fst_flags = libc::F_ALLOCATEALL;
+                    let _ = libc::fcntl(fd, libc::F_PREALLOCATE, &mut store);
+                }
+                if libc::ftruncate(fd, target_size as libc::off_t) == -1 {
+                    let err = io::Error::last_os_error();
+                    let _ = libc::close(fd);
+                    return Err(err);
+                }
+            }
+
+            if !existed_before || cur_size < target_size {
+                let sync_rc = if self.durability == DurabilityMode::StrictFua {
+                    let full_rc = libc::fcntl(fd, libc::F_FULLFSYNC);
+                    if full_rc == -1 {
+                        libc::fsync(fd)
+                    } else {
+                        0
+                    }
+                } else {
+                    libc::fsync(fd)
+                };
+                if sync_rc == -1 {
+                    let err = io::Error::last_os_error();
+                    let _ = libc::close(fd);
+                    return Err(err);
+                }
+                if let Err(err) = fsync_parent_dir(path) {
+                    let _ = libc::close(fd);
+                    return Err(err);
+                }
+            }
+            target_size
+        };
+
+        let slot = FileSlot(self.fds.len() as u16);
+        self.fds.push(fd);
+        Ok((slot, actual_size))
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -933,99 +1146,94 @@ fn fsync_parent_dir(path: &Path) -> io::Result<()> {
 
 #[cfg(target_os = "macos")]
 impl IoDriver for DarwinDriver {
+    fn durability(&self) -> DurabilityMode {
+        self.durability
+    }
+
     fn open_segment(&mut self, path: &Path, size_bytes: u64) -> io::Result<FileSlot> {
-        use std::ffi::CString;
-        use std::os::unix::ffi::OsStrExt;
+        self.open_segment_inner(path, size_bytes, false)
+            .map(|(slot, _)| slot)
+    }
 
-        assert_eq!(size_bytes % (SECTOR_SIZE as u64), 0);
-        let c_path = CString::new(path.as_os_str().as_bytes())
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in path"))?;
+    fn open_segment_at_least(
+        &mut self,
+        path: &Path,
+        min_size_bytes: u64,
+    ) -> io::Result<(FileSlot, u64)> {
+        self.open_segment_inner(path, min_size_bytes, true)
+    }
 
-        // SAFETY: Valid CString path probed before `O_CREAT` so newly created directory entries are fsynced.
-        let existed_before = unsafe {
-            let mut pre_st: libc::stat = std::mem::zeroed();
-            libc::stat(c_path.as_ptr(), &mut pre_st) == 0
-        };
-
-        // SAFETY: Valid CString path opened RW.
-        let fd = unsafe { libc::open(c_path.as_ptr(), libc::O_CREAT | libc::O_RDWR, 0o644) };
-        if fd < 0 {
-            return Err(io::Error::last_os_error());
-        }
-
-        // Bypass macOS unified buffer cache (`F_NOCACHE`, macOS counterpart to `O_DIRECT`).
-        // SAFETY: Valid open fd.
+    fn segment_len(&self, file: FileSlot) -> io::Result<u64> {
+        let &fd = self
+            .fds
+            .get(file.0 as usize)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid FileSlot"))?;
+        // SAFETY: `fd` is a valid open descriptor owned by `DarwinDriver`.
         unsafe {
-            if libc::fcntl(fd, libc::F_NOCACHE, 1) == -1 {
-                let err = io::Error::last_os_error();
-                let _ = libc::close(fd);
-                return Err(err);
-            }
-
             let mut st: libc::stat = std::mem::zeroed();
             if libc::fstat(fd, &mut st) == -1 {
-                let err = io::Error::last_os_error();
-                let _ = libc::close(fd);
-                return Err(err);
+                return Err(io::Error::last_os_error());
+            }
+            Ok(st.st_size.max(0) as u64)
+        }
+    }
+
+    fn grow_segment(&mut self, file: FileSlot, new_size_bytes: u64) -> io::Result<()> {
+        if new_size_bytes == 0 || !new_size_bytes.is_multiple_of(SECTOR_SIZE as u64) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "grow_segment size must be a positive multiple of 4096",
+            ));
+        }
+        let &fd = self
+            .fds
+            .get(file.0 as usize)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid FileSlot"))?;
+        // SAFETY: `fd` is a valid open descriptor owned by `DarwinDriver`.
+        unsafe {
+            let mut st: libc::stat = std::mem::zeroed();
+            if libc::fstat(fd, &mut st) == -1 {
+                return Err(io::Error::last_os_error());
             }
             let cur_size = st.st_size.max(0) as u64;
-            if cur_size > size_bytes {
-                let _ = libc::close(fd);
+            if new_size_bytes < cur_size {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
-                    format!(
-                        "refusing destructive truncation of existing segment {:?}: on-disk bytes {} exceeds requested {}",
-                        path, cur_size, size_bytes
-                    ),
+                    "refusing to shrink segment file",
                 ));
             }
-            if cur_size < size_bytes {
-                // Pre-allocate only the missing extent via `F_PREALLOCATE` + `ftruncate`
-                // so reopening an existing segment never allocates `+size_bytes` past EOF.
-                let mut store = libc::fstore_t {
-                    fst_flags: libc::F_ALLOCATECONTIG | libc::F_ALLOCATEALL,
-                    fst_posmode: libc::F_PEOFPOSMODE,
-                    fst_offset: 0,
-                    fst_length: (size_bytes - cur_size) as libc::off_t,
-                    fst_bytesalloc: 0,
-                };
-                if libc::fcntl(fd, libc::F_PREALLOCATE, &mut store) == -1 {
-                    store.fst_flags = libc::F_ALLOCATEALL;
-                    let _ = libc::fcntl(fd, libc::F_PREALLOCATE, &mut store);
-                }
-                if libc::ftruncate(fd, size_bytes as libc::off_t) == -1 {
-                    let err = io::Error::last_os_error();
-                    let _ = libc::close(fd);
-                    return Err(err);
-                }
+            if new_size_bytes == cur_size {
+                return Ok(());
             }
-
-            if !existed_before || cur_size < size_bytes {
-                let sync_rc = if self.durability == DurabilityMode::StrictFua {
-                    let full_rc = libc::fcntl(fd, libc::F_FULLFSYNC);
-                    if full_rc == -1 {
-                        libc::fsync(fd)
-                    } else {
-                        0
-                    }
-                } else {
+            let mut store = libc::fstore_t {
+                fst_flags: libc::F_ALLOCATECONTIG | libc::F_ALLOCATEALL,
+                fst_posmode: libc::F_PEOFPOSMODE,
+                fst_offset: 0,
+                fst_length: (new_size_bytes - cur_size) as libc::off_t,
+                fst_bytesalloc: 0,
+            };
+            if libc::fcntl(fd, libc::F_PREALLOCATE, &mut store) == -1 {
+                store.fst_flags = libc::F_ALLOCATEALL;
+                let _ = libc::fcntl(fd, libc::F_PREALLOCATE, &mut store);
+            }
+            if libc::ftruncate(fd, new_size_bytes as libc::off_t) == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            let sync_rc = if self.durability == DurabilityMode::StrictFua {
+                let full_rc = libc::fcntl(fd, libc::F_FULLFSYNC);
+                if full_rc == -1 {
                     libc::fsync(fd)
-                };
-                if sync_rc == -1 {
-                    let err = io::Error::last_os_error();
-                    let _ = libc::close(fd);
-                    return Err(err);
+                } else {
+                    0
                 }
-                if let Err(err) = fsync_parent_dir(path) {
-                    let _ = libc::close(fd);
-                    return Err(err);
-                }
+            } else {
+                libc::fsync(fd)
+            };
+            if sync_rc == -1 {
+                return Err(io::Error::last_os_error());
             }
         }
-
-        let slot = FileSlot(self.fds.len() as u16);
-        self.fds.push(fd);
-        Ok(slot)
+        Ok(())
     }
 
     fn register_dma_pool(&mut self, _pool: &DmaBufferPool) -> io::Result<()> {
@@ -1514,33 +1722,13 @@ impl UringDriver {
         self.stashed_cqes.push_back(IoCompletion { user_data, result });
         Ok(())
     }
-}
 
-#[cfg(target_os = "linux")]
-impl Drop for UringDriver {
-    fn drop(&mut self) {
-        if let Some(ref ring) = self.ring {
-            if self.files_registered {
-                let _ = ring.submitter().unregister_files();
-            }
-            if self.buffers_registered {
-                let _ = ring.submitter().unregister_buffers();
-            }
-        }
-        for &fd in &self.fds {
-            if fd >= 0 {
-                // SAFETY: Valid file descriptor owned by `UringDriver`.
-                unsafe {
-                    let _ = libc::close(fd);
-                }
-            }
-        }
-    }
-}
-
-#[cfg(target_os = "linux")]
-impl IoDriver for UringDriver {
-    fn open_segment(&mut self, path: &Path, size_bytes: u64) -> io::Result<FileSlot> {
+    fn open_segment_inner(
+        &mut self,
+        path: &Path,
+        size_bytes: u64,
+        allow_larger: bool,
+    ) -> io::Result<(FileSlot, u64)> {
         use std::ffi::CString;
         use std::os::unix::ffi::OsStrExt;
 
@@ -1573,7 +1761,7 @@ impl IoDriver for UringDriver {
 
         // Pre-allocate contiguous extents via `fallocate` so `RWF_DSYNC` never updates inode metadata.
         // SAFETY: Valid fd.
-        unsafe {
+        let actual_size = unsafe {
             let mut st: libc::stat = std::mem::zeroed();
             if libc::fstat(fd, &mut st) != 0 {
                 let err = io::Error::last_os_error();
@@ -1581,7 +1769,7 @@ impl IoDriver for UringDriver {
                 return Err(err);
             }
             let cur_size = st.st_size.max(0) as u64;
-            if cur_size > size_bytes {
+            if cur_size > size_bytes && !allow_larger {
                 let _ = libc::close(fd);
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
@@ -1591,15 +1779,20 @@ impl IoDriver for UringDriver {
                     ),
                 ));
             }
-            if cur_size < size_bytes {
-                let rc = libc::fallocate(fd, 0, 0, size_bytes as libc::off_t);
-                if rc != 0 && libc::ftruncate(fd, size_bytes as libc::off_t) != 0 {
+            let target_size = if cur_size > size_bytes {
+                cur_size.next_multiple_of(SECTOR_SIZE as u64)
+            } else {
+                size_bytes
+            };
+            if cur_size < target_size {
+                let rc = libc::fallocate(fd, 0, 0, target_size as libc::off_t);
+                if rc != 0 && libc::ftruncate(fd, target_size as libc::off_t) != 0 {
                     let err = io::Error::last_os_error();
                     let _ = libc::close(fd);
                     return Err(err);
                 }
             }
-            if !existed_before || cur_size < size_bytes {
+            if !existed_before || cur_size < target_size {
                 if libc::fsync(fd) != 0 {
                     let err = io::Error::last_os_error();
                     let _ = libc::close(fd);
@@ -1610,12 +1803,106 @@ impl IoDriver for UringDriver {
                     return Err(err);
                 }
             }
-        }
+            target_size
+        };
 
         let slot = FileSlot(self.fds.len() as u16);
         self.fds.push(fd);
         self.sync_registered_files()?;
-        Ok(slot)
+        Ok((slot, actual_size))
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for UringDriver {
+    fn drop(&mut self) {
+        if let Some(ref ring) = self.ring {
+            if self.files_registered {
+                let _ = ring.submitter().unregister_files();
+            }
+            if self.buffers_registered {
+                let _ = ring.submitter().unregister_buffers();
+            }
+        }
+        for &fd in &self.fds {
+            if fd >= 0 {
+                // SAFETY: Valid file descriptor owned by `UringDriver`.
+                unsafe {
+                    let _ = libc::close(fd);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl IoDriver for UringDriver {
+    fn open_segment(&mut self, path: &Path, size_bytes: u64) -> io::Result<FileSlot> {
+        self.open_segment_inner(path, size_bytes, false)
+            .map(|(slot, _)| slot)
+    }
+
+    fn open_segment_at_least(
+        &mut self,
+        path: &Path,
+        min_size_bytes: u64,
+    ) -> io::Result<(FileSlot, u64)> {
+        self.open_segment_inner(path, min_size_bytes, true)
+    }
+
+    fn segment_len(&self, file: FileSlot) -> io::Result<u64> {
+        let &fd = self
+            .fds
+            .get(file.0 as usize)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid FileSlot"))?;
+        // SAFETY: `fd` is a valid open descriptor owned by `UringDriver`.
+        unsafe {
+            let mut st: libc::stat = std::mem::zeroed();
+            if libc::fstat(fd, &mut st) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(st.st_size.max(0) as u64)
+        }
+    }
+
+    fn grow_segment(&mut self, file: FileSlot, new_size_bytes: u64) -> io::Result<()> {
+        if new_size_bytes == 0 || !new_size_bytes.is_multiple_of(SECTOR_SIZE as u64) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "grow_segment size must be a positive multiple of 4096",
+            ));
+        }
+        let &fd = self
+            .fds
+            .get(file.0 as usize)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid FileSlot"))?;
+        // SAFETY: `fd` is a valid open descriptor owned by `UringDriver`. Extending the inode
+        // in-place preserves the existing `fd` and its registered `IORING_REGISTER_FILES` `FileSlot`.
+        unsafe {
+            let mut st: libc::stat = std::mem::zeroed();
+            if libc::fstat(fd, &mut st) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let cur_size = st.st_size.max(0) as u64;
+            if new_size_bytes < cur_size {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "refusing to shrink segment file",
+                ));
+            }
+            if new_size_bytes == cur_size {
+                return Ok(());
+            }
+            let delta = (new_size_bytes - cur_size) as libc::off_t;
+            let rc = libc::posix_fallocate(fd, cur_size as libc::off_t, delta);
+            if rc != 0 && libc::ftruncate(fd, new_size_bytes as libc::off_t) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if libc::fsync(fd) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        Ok(())
     }
 
     fn register_dma_pool(&mut self, pool: &DmaBufferPool) -> io::Result<()> {

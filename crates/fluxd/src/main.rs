@@ -88,9 +88,17 @@ struct ServerArgs {
     #[arg(long, env = "FLUX_API_KEY")]
     api_key: Option<String>,
 
-    /// BLAKE3 CAS arena size in MiB (default: 256)
+    /// Initial BLAKE3 CAS arena size in MiB (default: 256)
     #[arg(long, env = "FLUX_CAS_ARENA_MB", default_value_t = 256)]
     cas_arena_mb: u64,
+
+    /// Maximum auto-grow BLAKE3 CAS arena size in MiB (default: 4096; always >= --cas-arena-mb)
+    #[arg(long, env = "FLUX_MAX_CAS_ARENA_MB", default_value_t = 4096)]
+    max_cas_arena_mb: u64,
+
+    /// Per-shard in-RAM CAS read cache budget in MiB (default: auto = 25% of --cas-arena-mb capped at 64 MiB; 0 disables)
+    #[arg(long, env = "FLUX_CAS_CACHE_MB")]
+    cas_cache_mb: Option<u64>,
 
     /// WAL segment size in MiB (min: 1)
     #[arg(long, env = "FLUX_WAL_SEGMENT_MB")]
@@ -329,6 +337,53 @@ fn resolve_cas_arena_bytes(cas_arena_mb: u64) -> std::io::Result<u64> {
         ));
     }
     Ok(bytes)
+}
+
+fn resolve_max_cas_arena_bytes(
+    cas_arena_bytes: u64,
+    max_cas_arena_mb: u64,
+) -> std::io::Result<u64> {
+    let bytes = max_cas_arena_mb.checked_mul(1024 * 1024).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "--max-cas-arena-mb overflows u64 byte size",
+        )
+    })?;
+    let max_u32_bytes = (u32::MAX as u64) * 4096;
+    if bytes > max_u32_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "--max-cas-arena-mb exceeds u32 CAS sector address space (max 16777215 MiB)",
+        ));
+    }
+    Ok(bytes.max(cas_arena_bytes))
+}
+
+fn resolve_cas_cache_bytes(
+    cas_arena_bytes: u64,
+    cas_cache_mb: Option<u64>,
+) -> std::io::Result<usize> {
+    match cas_cache_mb {
+        None => Ok(flux_core::default_cas_read_cache_bytes(
+            cas_arena_bytes,
+            false,
+        )),
+        Some(0) => Ok(0),
+        Some(mb) => {
+            let bytes_u64 = mb.checked_mul(1024 * 1024).ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "--cas-cache-mb overflows byte size",
+                )
+            })?;
+            usize::try_from(bytes_u64).map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "--cas-cache-mb exceeds platform address space",
+                )
+            })
+        }
+    }
 }
 
 fn build_https_root_store(custom_ca: Option<&Path>) -> Result<rustls::RootCertStore, String> {
@@ -1390,8 +1445,12 @@ async fn run_server(args: ServerArgs, is_dev_mode: bool) -> Result<(), Box<dyn s
     init_cluster_crypto_secrets(&crypto_seed);
 
     let cas_arena_bytes = resolve_cas_arena_bytes(args.cas_arena_mb)?;
+    let max_cas_arena_bytes = resolve_max_cas_arena_bytes(cas_arena_bytes, args.max_cas_arena_mb)?;
+    let cas_read_cache_bytes = resolve_cas_cache_bytes(cas_arena_bytes, args.cas_cache_mb)?;
     let mut cfg = ShardConfig {
         cas_arena_bytes,
+        max_cas_arena_bytes,
+        cas_read_cache_bytes: Some(cas_read_cache_bytes),
         shard_id: 0,
         replica_id: 0,
         cluster_size: 1,
@@ -1738,6 +1797,58 @@ mod tests {
         );
         assert!(resolve_cas_arena_bytes(16_777_216).is_err());
         assert!(resolve_cas_arena_bytes(u64::MAX).is_err());
+
+        // Auto-grow ceiling and CAS read cache sizing helpers
+        assert_eq!(
+            resolve_max_cas_arena_bytes(256 * 1024 * 1024, 4096).unwrap(),
+            4096 * 1024 * 1024
+        );
+        assert_eq!(
+            resolve_max_cas_arena_bytes(512 * 1024 * 1024, 256).unwrap(),
+            512 * 1024 * 1024
+        );
+        assert!(resolve_max_cas_arena_bytes(256 * 1024 * 1024, 16_777_216).is_err());
+        assert!(resolve_max_cas_arena_bytes(256 * 1024 * 1024, u64::MAX).is_err());
+
+        assert_eq!(
+            resolve_cas_cache_bytes(256 * 1024 * 1024, None).unwrap(),
+            64 * 1024 * 1024
+        );
+        assert_eq!(
+            resolve_cas_cache_bytes(64 * 1024 * 1024, None).unwrap(),
+            16 * 1024 * 1024
+        );
+        assert_eq!(
+            resolve_cas_cache_bytes(256 * 1024 * 1024, Some(0)).unwrap(),
+            0
+        );
+        assert_eq!(
+            resolve_cas_cache_bytes(256 * 1024 * 1024, Some(32)).unwrap(),
+            32 * 1024 * 1024
+        );
+        assert!(resolve_cas_cache_bytes(256 * 1024 * 1024, Some(u64::MAX)).is_err());
+
+        let cli_default = Cli::try_parse_from(["fluxd"]).unwrap();
+        assert_eq!(cli_default.server.cas_arena_mb, 256);
+        assert_eq!(cli_default.server.max_cas_arena_mb, 4096);
+        assert_eq!(cli_default.server.cas_cache_mb, None);
+
+        let cli_dev = Cli::try_parse_from([
+            "fluxd",
+            "dev",
+            "--max-cas-arena-mb",
+            "2048",
+            "--cas-cache-mb",
+            "16",
+        ])
+        .unwrap();
+        match cli_dev.command {
+            Some(Commands::Dev(dev_args)) => {
+                assert_eq!(dev_args.max_cas_arena_mb, 2048);
+                assert_eq!(dev_args.cas_cache_mb, Some(16));
+            }
+            other => panic!("expected Commands::Dev, got {other:?}"),
+        }
     }
 
     #[test]

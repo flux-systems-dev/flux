@@ -598,11 +598,13 @@ impl TemporalWorkflowServiceServer {
         &self,
         scope: &AuthScope,
         inner: ListWorkflowExecutionsRequest,
+        is_forwarded: bool,
         only_shard: Option<usize>,
     ) -> Result<ListWorkflowExecutionsResponse, Status> {
         check_ident_len("namespace", &inner.namespace)?;
         scope.check_namespace(&inner.namespace)?;
-        crate::edge::visibility_filter::validate_visibility_query_syntax(&inner.query)?;
+        let compiled =
+            crate::edge::visibility_filter::compile_visibility_query(&inner.query)?;
         self.validate_known_visibility_query_fields(&inner.namespace, &inner.query)
             .await?;
         let offset = if inner.next_page_token.is_empty() {
@@ -612,35 +614,98 @@ impl TemporalWorkflowServiceServer {
         } else {
             return Err(Status::invalid_argument("invalid next_page_token"));
         };
-        let mut all_items: Vec<(u64, WorkflowExecutionInfo)> = Vec::new();
+        let page_sz = if inner.page_size <= 0 {
+            100usize
+        } else {
+            (inner.page_size as usize).min(1000)
+        };
+        let has_custom_order = compiled.as_ref().is_some_and(|c| c.has_order_by());
+        let ns_norm = normalize_ns(&inner.namespace);
+        let ns_id = (xxh3_64(ns_norm.as_bytes()) as u32).max(1);
+
+        // Single-shard O(offset + page_size) fast path when using default ordering:
+        // reads directly from `ShardVisibilityIndex` without touching the shard actor thread
+        // and without cloning or sorting non-page rows.
+        if !has_custom_order {
+            let local_single = match only_shard {
+                Some(idx) => self.shards.get(idx).map(|s| (idx, s, true)),
+                None if self.shards.len() == 1 => {
+                    let s = &self.shards[0];
+                    if !is_forwarded && s.is_clustered() && !s.is_leader() {
+                        None
+                    } else {
+                        Some((0, s, false))
+                    }
+                }
+                None => None,
+            };
+            if let Some((_, s, strict_leader)) = local_single {
+                if strict_leader && s.is_clustered() && !s.is_leader() {
+                    return Err(Status::unavailable("not shard leader"));
+                }
+                let (executions, has_more) = {
+                    let guard = s
+                        .visibility_index()
+                        .read()
+                        .map_err(|_| Status::internal("visibility index lock poisoned"))?;
+                    guard.list_page_single_shard(
+                        &ns_norm,
+                        ns_id,
+                        compiled.as_ref(),
+                        offset,
+                        page_sz,
+                    )?
+                };
+                let next_page_token = if has_more {
+                    ((offset.saturating_add(executions.len())) as u64)
+                        .to_le_bytes()
+                        .to_vec()
+                } else {
+                    Vec::new()
+                };
+                return Ok(ListWorkflowExecutionsResponse {
+                    executions,
+                    next_page_token,
+                });
+            }
+            if only_shard.is_some() {
+                return Ok(ListWorkflowExecutionsResponse {
+                    executions: Vec::new(),
+                    next_page_token: Vec::new(),
+                });
+            }
+        }
+
+        let needed_per_shard = offset.saturating_add(page_sz).saturating_add(1);
+        let mut all_items: Vec<(u64, Arc<WorkflowExecutionInfo>)> = Vec::new();
         if let Some(idx) = only_shard {
             if let Some(s) = self.shards.get(idx) {
                 if s.is_clustered() && !s.is_leader() {
                     return Err(Status::unavailable("not shard leader"));
                 }
-                let (tx, rx) = oneshot::channel();
-                if s.tx
-                    .send(ShardRpcCommand::ListShardWorkflows {
-                        namespace: inner.namespace.clone(),
-                        query: inner.query.clone(),
-                        reply: tx,
-                    })
-                    .is_ok()
-                {
-                    if let Ok(part_res) = rx.await {
-                        let mut part = part_res?;
-                        all_items.append(&mut part);
-                    }
-                }
+                let mut part = {
+                    let guard = s
+                        .visibility_index()
+                        .read()
+                        .map_err(|_| Status::internal("visibility index lock poisoned"))?;
+                    guard.list_all_for_custom_order(&ns_norm, ns_id, compiled.as_ref())?
+                };
+                all_items.append(&mut part);
             }
         } else {
             for (idx, s) in self.shards.iter().enumerate() {
-                if s.is_clustered() && !s.is_leader() {
+                if !is_forwarded && s.is_clustered() && !s.is_leader() {
                     let mut shard_page_tok = Vec::new();
+                    let mut fetched_for_shard = 0usize;
+                    let shard_req_page_size = if has_custom_order {
+                        1000i32
+                    } else {
+                        needed_per_shard.clamp(1, 1000) as i32
+                    };
                     loop {
                         let per_shard_req = ListWorkflowExecutionsRequest {
                             namespace: inner.namespace.clone(),
-                            page_size: 1000,
+                            page_size: shard_req_page_size,
                             next_page_token: shard_page_tok.clone(),
                             query: inner.query.clone(),
                         };
@@ -656,15 +721,18 @@ impl TemporalWorkflowServiceServer {
                         {
                             Some(fwd_res) => {
                                 let part_resp = fwd_res?;
+                                fetched_for_shard += part_resp.executions.len();
                                 for info in part_resp.executions {
                                     let sort_ms = info
                                         .start_time
                                         .as_ref()
                                         .map(proto_ts_to_millis)
                                         .unwrap_or(0);
-                                    all_items.push((sort_ms, info));
+                                    all_items.push((sort_ms, Arc::new(info)));
                                 }
-                                if part_resp.next_page_token.is_empty() {
+                                if part_resp.next_page_token.is_empty()
+                                    || (!has_custom_order && fetched_for_shard >= needed_per_shard)
+                                {
                                     break;
                                 }
                                 shard_page_tok = part_resp.next_page_token;
@@ -673,75 +741,65 @@ impl TemporalWorkflowServiceServer {
                                 if s.is_clustered() && !s.is_leader() {
                                     return Err(Status::unavailable("no active shard leader"));
                                 }
-                                let (tx, rx) = oneshot::channel();
-                                if s.tx
-                                    .send(ShardRpcCommand::ListShardWorkflows {
-                                        namespace: inner.namespace.clone(),
-                                        query: inner.query.clone(),
-                                        reply: tx,
-                                    })
-                                    .is_ok()
-                                {
-                                    if let Ok(part_res) = rx.await {
-                                        let mut part = part_res?;
-                                        all_items.append(&mut part);
+                                let mut part = {
+                                    let guard = s.visibility_index().read().map_err(|_| {
+                                        Status::internal("visibility index lock poisoned")
+                                    })?;
+                                    if has_custom_order {
+                                        guard.list_all_for_custom_order(
+                                            &ns_norm,
+                                            ns_id,
+                                            compiled.as_ref(),
+                                        )?
+                                    } else {
+                                        guard.list_default_order(
+                                            &ns_norm,
+                                            ns_id,
+                                            compiled.as_ref(),
+                                            needed_per_shard,
+                                        )?
                                     }
-                                }
+                                };
+                                all_items.append(&mut part);
                                 break;
                             }
                         }
                     }
                     continue;
                 }
-                let (tx, rx) = oneshot::channel();
-                if s.tx
-                    .send(ShardRpcCommand::ListShardWorkflows {
-                        namespace: inner.namespace.clone(),
-                        query: inner.query.clone(),
-                        reply: tx,
-                    })
-                    .is_ok()
-                {
-                    if let Ok(part_res) = rx.await {
-                        let mut part = part_res?;
-                        all_items.append(&mut part);
+                let mut part = {
+                    let guard = s
+                        .visibility_index()
+                        .read()
+                        .map_err(|_| Status::internal("visibility index lock poisoned"))?;
+                    if has_custom_order {
+                        guard.list_all_for_custom_order(&ns_norm, ns_id, compiled.as_ref())?
+                    } else {
+                        guard.list_default_order(
+                            &ns_norm,
+                            ns_id,
+                            compiled.as_ref(),
+                            needed_per_shard,
+                        )?
                     }
-                }
+                };
+                all_items.append(&mut part);
             }
         }
-        all_items.sort_by(|a, b| {
-            b.0.cmp(&a.0).then_with(|| {
-                let wa = a
-                    .1
-                    .execution
-                    .as_ref()
-                    .map(|e| e.workflow_id.as_str())
-                    .unwrap_or("");
-                let wb = b
-                    .1
-                    .execution
-                    .as_ref()
-                    .map(|e| e.workflow_id.as_str())
-                    .unwrap_or("");
-                wa.cmp(wb)
-            })
-        });
-        crate::edge::visibility_filter::apply_order_by(&inner.query, &mut all_items)?;
-        let page_sz = if inner.page_size <= 0 {
-            100usize
-        } else {
-            (inner.page_size as usize).min(1000)
-        };
+        crate::shard_visibility::sort_default_arc_items(&mut all_items);
+        if has_custom_order {
+            crate::edge::visibility_filter::apply_order_by_compiled_arc(
+                compiled.as_ref(),
+                &mut all_items,
+            )?;
+        }
         let total = all_items.len();
-        let slice_end = offset.saturating_add(page_sz).min(total);
-        let executions: Vec<WorkflowExecutionInfo> = if offset < total {
-            all_items[offset..slice_end]
-                .iter()
-                .map(|(_, info)| info.clone())
-                .collect()
-        } else {
-            Vec::new()
-        };
+        let slice_start = offset.min(total);
+        let slice_end = slice_start.saturating_add(page_sz).min(total);
+        let executions: Vec<WorkflowExecutionInfo> = all_items[slice_start..slice_end]
+            .iter()
+            .map(|(_, info)| (**info).clone())
+            .collect();
         let next_page_token = if slice_end < total {
             (slice_end as u64).to_le_bytes().to_vec()
         } else {
@@ -1479,6 +1537,7 @@ impl TemporalWorkflowServiceServer {
                     next_page_token: inner.next_page_token,
                     query: clauses.join(" AND "),
                 },
+                false,
                 None,
             )
             .await?;
@@ -1537,6 +1596,7 @@ impl TemporalWorkflowServiceServer {
                     next_page_token: inner.next_page_token,
                     query: clauses.join(" AND "),
                 },
+                false,
                 None,
             )
             .await?;
@@ -2851,6 +2911,7 @@ impl TemporalWorkflowServiceServer {
                             next_page_token: next_tok,
                             query: inner.visibility_query.clone(),
                         },
+                        false,
                         None,
                     )
                     .await?;

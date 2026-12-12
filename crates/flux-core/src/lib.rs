@@ -26,10 +26,11 @@ pub use dag::{
     STEP_AUX_ACT_WAS_STARTED, STEP_AUX_SAME_TURN_CONT,
 };
 pub use engine::{
-    ActivityDeadlineSlot, ActivityDeadlineSpec, AppMetaCheckpointCallback,
-    ArchivedTerminalSummary, ArchivedTerminalTable, DispatchedActivityTask, DispatchedWorkflowTask,
-    ExecutionSlot, ExecutionStatus, ExpiredWftLease, PendingActivityControl,
-    PendingActivitySnapshot, ShardConfig, ShardCore, ShardEngine, SmallBuf,
+    default_cas_read_cache_bytes, resolve_max_cas_arena_bytes, ActivityDeadlineSlot,
+    ActivityDeadlineSpec, AppMetaCheckpointCallback, ArchivedTerminalSummary, ArchivedTerminalTable,
+    DispatchedActivityTask, DispatchedWorkflowTask, ExecutionSlot, ExecutionStatus,
+    ExpiredWftLease, PendingActivityControl, PendingActivitySnapshot, ShardConfig, ShardCore,
+    ShardEngine, SmallBuf,
     ACT_FLAG_CANCEL_REQUESTED, ACT_FLAG_PAUSED, ACT_FLAG_RESET, ACT_STATE_LEASED, ACT_STATE_MASK,
     APP_META_INLINE_MAX_BYTES, ARCHIVED_STATUS_EMPTY, ARCHIVED_STATUS_TOMBSTONE,
     MAX_PARALLEL_ACTIVITIES_PER_EXEC, MAX_USER_TIMERS_PER_EXEC,
@@ -297,6 +298,7 @@ mod tests {
             max_hot_steps: 4096,
             max_timers: 4096,
             max_cold_executions: 1024,
+            ..ShardConfig::default()
         };
         let mut core = ShardCore::boot(&mut sim, &PathBuf::from("/torture_4096"), cfg, 0).unwrap();
         assert_eq!(core.exec_index_capacity(), 8192);
@@ -383,6 +385,7 @@ mod tests {
             max_hot_steps: 131_072,
             max_timers: 4096,
             max_cold_executions: 65_536,
+            ..ShardConfig::default()
         };
         let mut core = ShardCore::boot(&mut sim, &PathBuf::from("/cold_50k"), cfg, 1_000).unwrap();
 
@@ -471,6 +474,7 @@ mod tests {
             max_hot_steps: 8192,
             max_timers: 1024,
             max_cold_executions: 1024,
+            ..ShardConfig::default()
         };
         let dir = PathBuf::from("/endurance_100k");
         let mut core = ShardCore::boot(&mut sim, &dir, cfg, 1_000).unwrap();
@@ -949,6 +953,7 @@ mod tests {
             max_hot_steps: 1024,
             max_timers: 256,
             max_cold_executions: 64,
+            ..ShardConfig::default()
         };
         let dir = PathBuf::from("/bug4_rollover");
         let mut core = ShardCore::boot(&mut sim, &dir, cfg, 1_000).unwrap();
@@ -1939,6 +1944,7 @@ mod tests {
                 max_hot_steps: 2_048,
                 max_timers: 256,
                 max_cold_executions: 128,
+                ..ShardConfig::default()
             };
             let mut core = ShardCore::boot(drv, data_dir, cfg.clone(), 1_000).unwrap();
 
@@ -2066,6 +2072,7 @@ mod tests {
             max_hot_steps: 256,
             max_timers: 64,
             max_cold_executions: 32,
+            ..ShardConfig::default()
         };
         let mut core = ShardCore::boot(&mut sim, &PathBuf::from("/r2_cold_pinned"), cfg, 1_000).unwrap();
 
@@ -2165,6 +2172,7 @@ mod tests {
             max_hot_steps: 1_024,
             max_timers: 128,
             max_cold_executions: 32,
+            ..ShardConfig::default()
         };
         let mut core = ShardCore::boot(&mut sim, &dir, cfg.clone(), 1_000).unwrap();
 
@@ -2404,6 +2412,7 @@ mod tests {
             max_hot_steps: 256,
             max_timers: 64,
             max_cold_executions: 32,
+            ..ShardConfig::default()
         };
         let mut core = ShardCore::boot(&mut sim, &PathBuf::from("/r2_arch_cas_wrap"), cfg, 1_000).unwrap();
 
@@ -2996,6 +3005,7 @@ mod tests {
             max_hot_steps: 1024,
             max_timers: 256,
             max_cold_executions: 128,
+            ..ShardConfig::default()
         };
         let dir = PathBuf::from("/flux_001_slab_64");
         let mut core = ShardCore::boot(&mut sim, &dir, cfg, 1_000).unwrap();
@@ -3406,5 +3416,203 @@ mod tests {
         assert_eq!(rec_k0.billable_step_count, 4);
         let rec_k1 = rec.get_execution(&k1).unwrap();
         assert_eq!(rec_k1.billable_step_count, 3);
+    }
+
+    #[test]
+    fn cas_auto_grow_and_crash_recovery_on_shard_core() {
+        let mut sim = SimDriver::new(0xCA50_A070);
+        let dir = PathBuf::from("/cas_auto_grow_shard_core");
+        let cfg = ShardConfig {
+            arena_bytes: 16 * 1024 * 1024,
+            wal_segment_bytes: 2 * 1024 * 1024,
+            cas_arena_bytes: 1024 * 1024,         // 1 MiB initial (256 sectors)
+            max_cas_arena_bytes: 4 * 1024 * 1024, // 4 MiB ceiling (1024 sectors)
+            cold_segment_bytes: 256 * 1024,
+            max_hot_executions: 128,
+            max_dag_chunks: 256,
+            max_hot_steps: 1024,
+            max_timers: 256,
+            max_cold_executions: 32,
+            ..ShardConfig::default()
+        };
+        let mut core = ShardCore::boot(&mut sim, &dir, cfg, 1_000).unwrap();
+        assert_eq!(core.cas.max_sectors(), 256);
+        assert_eq!(core.cas.hard_max_sectors(), 1024);
+
+        // Start 36 live workflows with distinct 64 KiB inputs (2.25 MiB > 1 MiB initial arena).
+        let mut expected_payloads: Vec<(ExecutionKey, Vec<u8>)> = Vec::new();
+        for i in 0..36u128 {
+            let mut payload = vec![0u8; 64 * 1024];
+            for (idx, b) in payload.iter_mut().enumerate() {
+                *b = ((idx.wrapping_mul(13) ^ (i as usize).wrapping_mul(29)) & 0xFF) as u8;
+            }
+            let root_id = 0xA070_0000 + i;
+            core.start_workflow(&mut sim, 1, root_id, 77, &payload, 1_000 + i as u64)
+                .unwrap();
+            core.flush_staged_and_emit_replication(&mut sim, None)
+                .unwrap();
+            core.poll_io_completions(&mut sim, 1, None).unwrap();
+            expected_payloads.push((
+                ExecutionKey {
+                    namespace_id: 1,
+                    root_exec_id: root_id,
+                    branch_id: 0,
+                },
+                payload,
+            ));
+        }
+
+        assert!(core.cas.grow_count() >= 2, "expected 1 MiB -> 2 MiB -> 4 MiB growth");
+        assert_eq!(core.cas.max_sectors(), 1024);
+
+        // Simulate sudden crash (`kill -9`) and reboot with the EXACT SAME `ShardConfig` (`1 MiB` initial).
+        drop(core);
+        sim.simulate_power_loss_reset();
+
+        let mut recovered = ShardCore::boot(&mut sim, &dir, cfg, 2_000).unwrap();
+        assert_eq!(
+            recovered.cas.max_sectors(),
+            1024,
+            "boot must adopt grown 4 MiB .flux.cas size without truncation"
+        );
+        assert_eq!(recovered.cas.hard_max_sectors(), 1024);
+
+        // Read back ALL 36 workflows' CAS payloads (both pre-growth and post-growth) with BLAKE3 check!
+        for (idx, (key, expected)) in expected_payloads.iter().enumerate() {
+            let slot = recovered
+                .get_execution(key)
+                .unwrap_or_else(|| panic!("workflow {idx} missing after recovery"));
+            let step = recovered
+                .dag
+                .first_step_of_lineage(slot.dag_head_chunk_idx)
+                .expect("WorkflowStarted step must exist");
+            let ticket = flux_wal::CasTicket::from_bytes(step.payload_slice())
+                .expect("WorkflowStarted step must carry CasTicket");
+            let actual = recovered
+                .read_cas_blob(&mut sim, &ticket)
+                .unwrap_or_else(|e| panic!("failed reading recovered blob {idx}: {e}"));
+            assert_eq!(&actual, expected, "workflow {idx} payload mismatch after crash");
+        }
+    }
+
+    #[test]
+    fn cas_hard_ceiling_completion_headroom_prevents_deadlock_on_shard_core() {
+        let mut sim = SimDriver::new(0xCA50_DEAD);
+        let dir = PathBuf::from("/cas_headroom_deadlock");
+        let cfg = ShardConfig {
+            arena_bytes: 16 * 1024 * 1024,
+            wal_segment_bytes: 2 * 1024 * 1024,
+            cas_arena_bytes: 1024 * 1024,     // 1 MiB = 256 sectors; 8% reserved = 20 -> limit = 236
+            max_cas_arena_bytes: 1024 * 1024, // hard ceiling = 1 MiB
+            cold_segment_bytes: 256 * 1024,
+            max_hot_executions: 128,
+            max_dag_chunks: 256,
+            max_hot_steps: 1024,
+            max_timers: 256,
+            max_cold_executions: 32,
+            ..ShardConfig::default()
+        };
+        let mut core = ShardCore::boot(&mut sim, &dir, cfg, 1_000).unwrap();
+
+        let flush = |c: &mut ShardCore, d: &mut SimDriver| {
+            c.flush_staged_and_emit_replication(d, None).unwrap();
+            while c.wal.is_flush_in_flight() {
+                c.poll_io_completions(d, 1, None).unwrap();
+            }
+        };
+
+        // Start 29 live workflows with distinct 32 KiB (8-sector) inputs = 232 sectors (<= 236).
+        let mut keys = Vec::new();
+        for i in 0..29u128 {
+            let mut payload = vec![(i as u8).wrapping_add(1); 32 * 1024];
+            payload[0] = i as u8;
+            let root_id = 0xDEAD_0000 + i;
+            core.start_workflow(&mut sim, 1, root_id, 1, &payload, 1_000 + i as u64)
+                .unwrap();
+            keys.push(ExecutionKey {
+                namespace_id: 1,
+                root_exec_id: root_id,
+                branch_id: 0,
+            });
+        }
+        flush(&mut core, &mut sim);
+
+        // Workflow #30 (32 KiB -> 240 > 236) MUST be rejected with StorageFull before eating headroom!
+        let extra_payload = vec![0xEEu8; 32 * 1024];
+        let start_err = core
+            .start_workflow(&mut sim, 1, 0xDEAD_0099, 1, &extra_payload, 1_100)
+            .unwrap_err();
+        assert_eq!(start_err.kind(), std::io::ErrorKind::StorageFull);
+
+        // Large external Signal MUST also be rejected with StorageFull at the 92% admission wall!
+        let sig_err = core
+            .signal_workflow(&mut sim, keys[0], 1, &extra_payload, 1_101)
+            .unwrap_err();
+        assert_eq!(sig_err.kind(), std::io::ErrorKind::StorageFull);
+
+        // Meanwhile, in-flight workflows MUST be able to complete with large completion payloads
+        // using the reserved 8% headroom — preventing CAS exhaustion deadlock!
+        for i in 0..4usize {
+            let key = keys[i];
+            let _wft = core
+                .poll_workflow_task_matching(5_000, 1_200 + i as u64, |k| *k == key)
+                .expect("in-flight workflow must be pollable");
+            let mut comp_payload = vec![0xA0 + i as u8; 12 * 1024]; // 3 sectors each
+            comp_payload[0] = i as u8;
+            core.complete_workflow(&mut sim, key, &comp_payload, 1_210 + i as u64)
+                .expect("completion must succeed inside reserved 8% headroom");
+        }
+        flush(&mut core, &mut sim);
+
+        // After completions are durable and closed runs can be evicted by GC, new starts succeed again!
+        core.start_workflow(&mut sim, 1, 0xDEAD_0099, 1, &extra_payload, 1_300)
+            .expect("new workflow must succeed once completed workflows release CAS sectors");
+        flush(&mut core, &mut sim);
+    }
+
+    #[test]
+    fn cas_read_cache_config_disabled_custom_and_defaults() {
+        assert_eq!(
+            default_cas_read_cache_bytes(256 * 1024 * 1024, false),
+            64 * 1024 * 1024
+        );
+        assert_eq!(
+            default_cas_read_cache_bytes(256 * 1024 * 1024, true),
+            32 * 1024 * 1024
+        );
+        assert_eq!(
+            default_cas_read_cache_bytes(64 * 1024 * 1024, false),
+            16 * 1024 * 1024
+        );
+
+        let mut sim = SimDriver::new(0xCA5C_AC4E);
+        // 1. Disabled (`Some(0)`):
+        let cfg_off = ShardConfig {
+            cas_arena_bytes: 1024 * 1024,
+            cas_read_cache_bytes: Some(0),
+            ..ShardConfig::default()
+        };
+        let core_off = ShardCore::boot(&mut sim, &PathBuf::from("/cache_off"), cfg_off, 1_000).unwrap();
+        assert_eq!(core_off.cas.read_cache_budget_bytes(), 0);
+
+        // 2. Custom (`Some(2 MiB)`):
+        let cfg_custom = ShardConfig {
+            cas_arena_bytes: 1024 * 1024,
+            cas_read_cache_bytes: Some(2 * 1024 * 1024),
+            ..ShardConfig::default()
+        };
+        let core_custom =
+            ShardCore::boot(&mut sim, &PathBuf::from("/cache_custom"), cfg_custom, 1_000).unwrap();
+        assert_eq!(core_custom.cas.read_cache_budget_bytes(), 2 * 1024 * 1024);
+
+        // 3. Default (`None` -> 25% of `cas_arena_bytes`):
+        let cfg_default = ShardConfig {
+            cas_arena_bytes: 4 * 1024 * 1024,
+            cas_read_cache_bytes: None,
+            ..ShardConfig::default()
+        };
+        let core_default =
+            ShardCore::boot(&mut sim, &PathBuf::from("/cache_def"), cfg_default, 1_000).unwrap();
+        assert_eq!(core_default.cas.read_cache_budget_bytes(), 1024 * 1024);
     }
 }

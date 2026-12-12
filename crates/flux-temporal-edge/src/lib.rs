@@ -11,6 +11,7 @@ pub mod proto_compat_gate;
 pub(crate) mod request_validation;
 pub mod schedule_spec;
 pub mod schedules;
+pub mod shard_visibility;
 pub mod shm_ring;
 pub mod telemetry;
 pub mod temporal_proto;

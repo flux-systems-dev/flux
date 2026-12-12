@@ -1802,6 +1802,9 @@ async fn unexpected_query_type_failure_attaches_query_failed_detail_direct_and_f
         leader_quorum_ok: Arc::new(AtomicBool::new(false)),
         leader_addr: Arc::new(RwLock::new(Some(format!("http://{leader_addr}")))),
         schedule_engine_slot: Arc::new(RwLock::new(None)),
+        visibility_index: Arc::new(RwLock::new(
+            crate::shard_visibility::ShardVisibilityIndex::new(),
+        )),
     };
     let follower_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let follower_addr = follower_listener.local_addr().unwrap();

@@ -659,6 +659,7 @@ fn bench_7_multicore_shared_nothing_linear_scaling() {
                     max_hot_steps: 32_768,
                     max_timers: 8192,
                     max_cold_executions: 1024,
+                    ..ShardConfig::default()
                 };
                 let _ = &mut cfg;
 

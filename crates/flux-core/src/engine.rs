@@ -1553,6 +1553,14 @@ pub struct ShardConfig {
     pub arena_bytes: usize,
     pub wal_segment_bytes: u64,
     pub cas_arena_bytes: u64,
+    /// Hard auto-grow ceiling for `.flux.cas` in bytes.
+    /// `0` selects automatic sizing: `(cas_arena_bytes * 16).max(4 GiB)` when
+    /// `cas_arena_bytes >= 16 MiB`, or fixed at `cas_arena_bytes` for tiny `< 16 MiB` arenas.
+    pub max_cas_arena_bytes: u64,
+    /// Optional per-shard in-RAM CAS read cache budget in bytes.
+    /// `None` auto-sizes to `(cas_arena_bytes / 4).min(64 MiB)` (or `32 MiB` cap for multi-shard),
+    /// `Some(0)` disables the cache, and `Some(n)` reserves exactly `n` bytes.
+    pub cas_read_cache_bytes: Option<usize>,
     pub cold_segment_bytes: u64,
     pub max_hot_executions: u32,
     pub max_dag_chunks: u32,
@@ -1572,6 +1580,8 @@ impl Default for ShardConfig {
             arena_bytes: 0, // Auto-sized to exact slab demand rounded up to 2 MiB hugepage boundary
             wal_segment_bytes: 32 * 1024 * 1024,
             cas_arena_bytes: 64 * 1024 * 1024,
+            max_cas_arena_bytes: 0,
+            cas_read_cache_bytes: None,
             cold_segment_bytes: 16 * 1024 * 1024,
             max_hot_executions: 16_384,
             max_dag_chunks: 32_768,
@@ -1579,6 +1589,44 @@ impl Default for ShardConfig {
             max_timers: 65_536,
             max_cold_executions: 2_048,
         }
+    }
+}
+
+/// Memory a shard sets aside for payloads it has recently read or written when `cas_read_cache_bytes`
+/// is `None`. The arena bounds how much payload a shard holds initially, so the cache is a quarter of
+/// it, up to a ceiling (`64 MiB` for 1-shard, `32 MiB` per shard for multi-shard deployments).
+pub fn default_cas_read_cache_bytes(cas_arena_bytes: u64, multi_shard: bool) -> usize {
+    let ceiling: u64 = if multi_shard {
+        32 * 1024 * 1024
+    } else {
+        64 * 1024 * 1024
+    };
+    (cas_arena_bytes / 4).min(ceiling) as usize
+}
+
+/// Resolve the effective hard auto-grow ceiling for `.flux.cas` in bytes.
+pub fn resolve_max_cas_arena_bytes(
+    cas_arena_bytes: u64,
+    configured_max: u64,
+) -> io::Result<u64> {
+    let max_u32_bytes = (u32::MAX as u64) * 4096;
+    if configured_max > 0 {
+        if !configured_max.is_multiple_of(4096) || configured_max > max_u32_bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "max_cas_arena_bytes must be a multiple of 4096 within u32 sector limit",
+            ));
+        }
+        return Ok(configured_max.max(cas_arena_bytes));
+    }
+    if cas_arena_bytes < 16 * 1024 * 1024 {
+        Ok(cas_arena_bytes)
+    } else {
+        const FOUR_GIB: u64 = 4 * 1024 * 1024 * 1024;
+        Ok(cas_arena_bytes
+            .saturating_mul(16)
+            .max(FOUR_GIB)
+            .min(max_u32_bytes))
     }
 }
 
@@ -1796,6 +1844,8 @@ impl ShardCore {
                 "cas_arena_bytes must be a positive multiple of 4096 within u32 sector limit",
             ));
         }
+        let resolved_max_cas_bytes =
+            resolve_max_cas_arena_bytes(cfg.cas_arena_bytes, cfg.max_cas_arena_bytes)?;
         if cfg.cold_segment_bytes == 0
             || !cfg.cold_segment_bytes.is_multiple_of(4096)
             || (cfg.cold_segment_bytes / 4096) > u32::MAX as u64
@@ -1853,7 +1903,8 @@ impl ShardCore {
         let sb_file = driver.open_segment(&sb_path, SUPERBLOCK_FILE_BYTES)?;
         let wal_file_0 = driver.open_segment(&wal_path_0, cfg.wal_segment_bytes)?;
         let wal_file_1 = driver.open_segment(&wal_path_1, cfg.wal_segment_bytes)?;
-        let cas_file = driver.open_segment(&cas_path, cfg.cas_arena_bytes)?;
+        let (cas_file, actual_cas_bytes) =
+            driver.open_segment_at_least(&cas_path, cfg.cas_arena_bytes)?;
         let cold_file = driver.open_segment(&cold_path, cfg.cold_segment_bytes)?;
         driver.register_dma_pool(&pool)?;
 
@@ -1873,9 +1924,16 @@ impl ShardCore {
         };
         let sb = SuperBlockStore::open_or_init(driver, &mut pool, sb_file, init_sb)?;
 
-        let max_cas_entries = ((cfg.cas_arena_bytes / 4096) as usize).clamp(4096, 65_536);
+        let boot_cas_bytes = actual_cas_bytes.max(cfg.cas_arena_bytes);
+        let hard_max_cas_bytes = resolved_max_cas_bytes.max(boot_cas_bytes);
+        let max_cas_entries = ((boot_cas_bytes / 4096) as usize).clamp(4096, 1_048_576);
         let mut cas =
-            Blake3CasArena::new(&mut pool, cas_file, cfg.cas_arena_bytes, max_cas_entries)?;
+            Blake3CasArena::open(driver, &mut pool, cas_file, boot_cas_bytes, max_cas_entries)?;
+        cas.set_max_arena_bytes(hard_max_cas_bytes)?;
+        let read_cache_bytes = cfg
+            .cas_read_cache_bytes
+            .unwrap_or_else(|| default_cas_read_cache_bytes(cfg.cas_arena_bytes, cfg.shard_id > 0));
+        cas.enable_read_cache(read_cache_bytes);
         let mut cold = ColdSleepStore::new(
             &mut pool,
             cold_file,
@@ -3256,6 +3314,18 @@ impl ShardCore {
         self.term_lru.invalidate_reclaimed_cas(&self.cas);
     }
 
+    /// Admission-priority payload helper for `start_workflow` and `signal_workflow`:
+    /// refuses to consume the final 8% completion-only CAS headroom once at `hard_max_sectors`,
+    /// guaranteeing in-flight workflows can always complete/terminate and release CAS space.
+    #[inline]
+    fn prepare_payload_admission<D: IoDriver>(
+        &mut self,
+        driver: &mut D,
+        payload: &[u8],
+    ) -> io::Result<(Option<CasTicket>, u16)> {
+        self.prepare_payload_with_pins_priority(driver, payload, &[], false)
+    }
+
     #[inline]
     fn prepare_payload_with_pin<D: IoDriver>(
         &mut self,
@@ -3277,6 +3347,17 @@ impl ShardCore {
         driver: &mut D,
         payload: &[u8],
         extra_pins: &[CasTicket],
+    ) -> io::Result<(Option<CasTicket>, u16)> {
+        self.prepare_payload_with_pins_priority(driver, payload, extra_pins, true)
+    }
+
+    #[inline]
+    fn prepare_payload_with_pins_priority<D: IoDriver>(
+        &mut self,
+        driver: &mut D,
+        payload: &[u8],
+        extra_pins: &[CasTicket],
+        allow_headroom: bool,
     ) -> io::Result<(Option<CasTicket>, u16)> {
         if payload.len() > 256 {
             if let Some(ticket) = self.cas.lookup_existing(payload) {
@@ -3324,10 +3405,11 @@ impl ShardCore {
             let external_cas_pins = &mut self.external_cas_pins;
             let mut unpinned_archived = false;
 
-            let (ticket, newly_written) = self.cas.put_blob_tracked_with_gc(
+            let (ticket, newly_written) = self.cas.put_blob_tracked_with_gc_priority(
                 driver,
                 &mut self.pool,
                 payload,
+                allow_headroom,
                 |bitmap, max_sectors, gc_pass| {
                     for ep in extra_pins {
                         let secs = (ep.byte_len as u64).div_ceil(4096).max(1);
@@ -5636,7 +5718,7 @@ impl ShardCore {
             ));
         }
 
-        let (cas_ticket, rec_flags) = self.prepare_payload(driver, input_payload)?;
+        let (cas_ticket, rec_flags) = self.prepare_payload_admission(driver, input_payload)?;
         let body_slice: &[u8] = if let Some(ref t) = cas_ticket {
             &t.to_bytes()
         } else {
@@ -8742,7 +8824,7 @@ impl ShardCore {
             }
         }
 
-        let (cas_ticket, rec_flags) = self.prepare_payload(driver, signal_payload)?;
+        let (cas_ticket, rec_flags) = self.prepare_payload_admission(driver, signal_payload)?;
         let body_len = if cas_ticket.is_some() {
             40
         } else {

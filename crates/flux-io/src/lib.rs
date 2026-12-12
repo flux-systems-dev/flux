@@ -517,4 +517,161 @@ mod tests {
             let _ = std::fs::remove_dir_all(&dir);
         }
     }
+
+    #[test]
+    fn drivers_are_strict_unless_built_otherwise() {
+        assert_eq!(SimDriver::new(7).durability(), DurabilityMode::StrictFua);
+        #[cfg(target_os = "macos")]
+        for mode in [DurabilityMode::StrictFua, DurabilityMode::DirectNoCacheOnly] {
+            assert_eq!(DarwinDriver::new(mode, 8).durability(), mode);
+        }
+    }
+
+    #[test]
+    fn a_companion_file_is_synced_in_either_mode() {
+        use std::io::Write;
+
+        for mode in [DurabilityMode::StrictFua, DurabilityMode::DirectNoCacheOnly] {
+            let path = std::env::temp_dir().join(format!(
+                "flux_io_sync_file_{}_{mode:?}.bin",
+                std::process::id()
+            ));
+            let mut file = std::fs::File::create(&path).unwrap();
+            file.write_all(b"journal frame").unwrap();
+            mode.sync_file(&file).unwrap();
+            drop(file);
+            assert_eq!(std::fs::read(&path).unwrap(), b"journal frame");
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+
+    #[test]
+    fn sim_driver_grow_segment_and_open_segment_at_least_preserves_data_and_faults() {
+        let mut arena = HugeArena::new(2 * 1024 * 1024).unwrap();
+        let mut pool = DmaBufferPool::from_arena(&mut arena, 8);
+        let mut sim = SimDriver::new(0x6207_0001);
+        let path = PathBuf::from("growable.cas");
+        let (slot, initial_len) = sim.open_segment_at_least(&path, 16 * 4096).unwrap();
+        assert_eq!(initial_len, 16 * 4096);
+        assert_eq!(sim.segment_len(slot).unwrap(), 16 * 4096);
+        sim.register_dma_pool(&pool).unwrap();
+
+        let wbuf = pool.acquire().unwrap();
+        let rbuf = pool.acquire().unwrap();
+        let mut cqes = [IoCompletion {
+            user_data: 0,
+            result: 0,
+        }; 4];
+
+        // Write sector 15 (last sector before grow).
+        pool.page_mut(wbuf).bytes.fill(0x3A);
+        sim.submit_write_sector_fua(slot, 15 * 4096, wbuf, &pool, 1)
+            .unwrap();
+        assert_eq!(sim.flush_and_reap(1, &mut cqes).unwrap(), 1);
+        assert_eq!(cqes[0].result, 4096);
+
+        // Shrink and misaligned grows must be rejected.
+        assert_eq!(
+            sim.grow_segment(slot, 8 * 4096).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            sim.grow_segment(slot, 16 * 4096 + 1).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+
+        // Grow in-place to 64 sectors and write sector 63.
+        sim.grow_segment(slot, 64 * 4096).unwrap();
+        assert_eq!(sim.segment_len(slot).unwrap(), 64 * 4096);
+
+        pool.page_mut(wbuf).bytes.fill(0xC5);
+        sim.submit_write_sector_fua(slot, 63 * 4096, wbuf, &pool, 2)
+            .unwrap();
+        assert_eq!(sim.flush_and_reap(1, &mut cqes).unwrap(), 1);
+        assert_eq!(cqes[0].result, 4096);
+
+        // Re-open with smaller `min_size_bytes` via `open_segment_at_least`: must NOT truncate!
+        let (slot2, reopened_len) = sim.open_segment_at_least(&path, 16 * 4096).unwrap();
+        assert_eq!(slot2, slot);
+        assert_eq!(reopened_len, 64 * 4096);
+
+        // Verify pre-growth sector 15 and post-growth sector 63 both read back intact.
+        sim.submit_read_sector(slot2, 15 * 4096, rbuf, &mut pool, 3)
+            .unwrap();
+        assert_eq!(sim.flush_and_reap(1, &mut cqes).unwrap(), 1);
+        assert!(pool.page(rbuf).bytes.iter().all(|&b| b == 0x3A));
+
+        sim.submit_read_sector(slot2, 63 * 4096, rbuf, &mut pool, 4)
+            .unwrap();
+        assert_eq!(sim.flush_and_reap(1, &mut cqes).unwrap(), 1);
+        assert!(pool.page(rbuf).bytes.iter().all(|&b| b == 0xC5));
+
+        pool.release(rbuf);
+        pool.release(wbuf);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn darwin_driver_grow_segment_and_open_segment_at_least_roundtrip() {
+        let tmp_path = std::env::temp_dir().join(format!(
+            "flux_io_darwin_grow_{}.cas",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&tmp_path);
+
+        let mut arena = HugeArena::new(2 * 1024 * 1024).unwrap();
+        let mut pool = DmaBufferPool::from_arena(&mut arena, 8);
+        let wbuf = pool.acquire().unwrap();
+        let rbuf = pool.acquire().unwrap();
+        let mut cqes = [IoCompletion {
+            user_data: 0,
+            result: 0,
+        }; 4];
+
+        {
+            let mut drv = DarwinDriver::new(DurabilityMode::DirectNoCacheOnly, 32);
+            let (slot, len0) = drv.open_segment_at_least(&tmp_path, 16 * 4096).unwrap();
+            assert_eq!(len0, 16 * 4096);
+            drv.register_dma_pool(&pool).unwrap();
+
+            pool.page_mut(wbuf).bytes.fill(0x4E);
+            drv.submit_write_sector_fua(slot, 15 * 4096, wbuf, &pool, 10)
+                .unwrap();
+            assert_eq!(drv.flush_and_reap(1, &mut cqes).unwrap(), 1);
+            assert_eq!(cqes[0].result, 4096);
+
+            // Grow to 64 sectors in-place, preserving `FileSlot`.
+            drv.grow_segment(slot, 64 * 4096).unwrap();
+            assert_eq!(drv.segment_len(slot).unwrap(), 64 * 4096);
+            assert_eq!(std::fs::metadata(&tmp_path).unwrap().len(), 64 * 4096);
+
+            pool.page_mut(wbuf).bytes.fill(0x91);
+            drv.submit_write_sector_fua(slot, 63 * 4096, wbuf, &pool, 11)
+                .unwrap();
+            assert_eq!(drv.flush_and_reap(1, &mut cqes).unwrap(), 1);
+            assert_eq!(cqes[0].result, 4096);
+        }
+
+        // Reopen with smaller requested `min_size_bytes`: must adopt full 64-sector length!
+        {
+            let mut drv = DarwinDriver::new(DurabilityMode::DirectNoCacheOnly, 32);
+            let (slot, len1) = drv.open_segment_at_least(&tmp_path, 16 * 4096).unwrap();
+            assert_eq!(len1, 64 * 4096);
+            drv.register_dma_pool(&pool).unwrap();
+
+            drv.submit_read_sector(slot, 15 * 4096, rbuf, &mut pool, 12)
+                .unwrap();
+            assert_eq!(drv.flush_and_reap(1, &mut cqes).unwrap(), 1);
+            assert!(pool.page(rbuf).bytes.iter().all(|&b| b == 0x4E));
+
+            drv.submit_read_sector(slot, 63 * 4096, rbuf, &mut pool, 13)
+                .unwrap();
+            assert_eq!(drv.flush_and_reap(1, &mut cqes).unwrap(), 1);
+            assert!(pool.page(rbuf).bytes.iter().all(|&b| b == 0x91));
+        }
+
+        pool.release(rbuf);
+        pool.release(wbuf);
+        let _ = std::fs::remove_file(&tmp_path);
+    }
 }

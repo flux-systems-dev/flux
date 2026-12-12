@@ -1364,9 +1364,119 @@ fn eval_expr(info: &WorkflowExecutionInfo, expr: &Expr) -> Result<bool, Status> 
     }
 }
 
+pub(crate) const ALL_STATUS_MASK: u16 = 0x03FF;
+
+fn status_code_bit(code: i32) -> u16 {
+    if (0..10).contains(&code) {
+        1u16 << (code as u32)
+    } else {
+        1u16 << 0
+    }
+}
+
+fn exact_status_mask_expr(expr: &Expr) -> Option<u16> {
+    match expr {
+        Expr::And(items) => {
+            let mut acc = ALL_STATUS_MASK;
+            for item in items {
+                acc &= exact_status_mask_expr(item)?;
+            }
+            Some(acc)
+        }
+        Expr::Or(items) => {
+            let mut acc = 0u16;
+            for item in items {
+                acc |= exact_status_mask_expr(item)?;
+            }
+            Some(acc)
+        }
+        Expr::Not(inner) => exact_status_mask_expr(inner).map(|m| ALL_STATUS_MASK & !m),
+        Expr::Pred(pred) => match pred {
+            Predicate::Compare { field, op, value }
+                if field.eq_ignore_ascii_case("ExecutionStatus") =>
+            {
+                let code = parse_status_filter_strict(&value.as_str_cow()).ok()?;
+                let bit = status_code_bit(code);
+                match op {
+                    CmpOp::Eq => Some(bit),
+                    CmpOp::Ne => Some(ALL_STATUS_MASK & !bit),
+                    _ => None,
+                }
+            }
+            Predicate::InList {
+                field,
+                negated,
+                values,
+            } if field.eq_ignore_ascii_case("ExecutionStatus") => {
+                let mut mask = 0u16;
+                for v in values {
+                    let code = parse_status_filter_strict(&v.as_str_cow()).ok()?;
+                    mask |= status_code_bit(code);
+                }
+                Some(if *negated {
+                    ALL_STATUS_MASK & !mask
+                } else {
+                    mask
+                })
+            }
+            _ => None,
+        },
+    }
+}
+
+fn upper_bound_status_mask_expr(expr: &Expr) -> u16 {
+    match expr {
+        Expr::And(items) => {
+            let mut acc = ALL_STATUS_MASK;
+            for item in items {
+                acc &= upper_bound_status_mask_expr(item);
+            }
+            acc
+        }
+        Expr::Or(items) => {
+            let mut acc = 0u16;
+            for item in items {
+                acc |= upper_bound_status_mask_expr(item);
+            }
+            acc
+        }
+        Expr::Not(inner) => exact_status_mask_expr(inner)
+            .map(|m| ALL_STATUS_MASK & !m)
+            .unwrap_or(ALL_STATUS_MASK),
+        Expr::Pred(_) => exact_status_mask_expr(expr).unwrap_or(ALL_STATUS_MASK),
+    }
+}
+
 pub(crate) struct CompiledVisibilityQuery {
     filter: Option<Expr>,
     order: Vec<OrderKey>,
+}
+
+impl CompiledVisibilityQuery {
+    #[inline]
+    pub(crate) fn has_order_by(&self) -> bool {
+        !self.order.is_empty()
+    }
+
+    /// Returns `Some(mask)` when the query's `WHERE` clause is empty or constrains ONLY
+    /// `ExecutionStatus` (so matching depends solely on `(mask & (1 << status)) != 0`).
+    #[inline]
+    pub(crate) fn exact_status_mask(&self) -> Option<u16> {
+        match self.filter.as_ref() {
+            None => Some(ALL_STATUS_MASK),
+            Some(expr) => exact_status_mask_expr(expr),
+        }
+    }
+
+    /// Returns a conservative superset bitmask of `ExecutionStatus` values (0..=9) that can
+    /// possibly satisfy the query's `WHERE` clause.
+    #[inline]
+    pub(crate) fn upper_bound_status_mask(&self) -> u16 {
+        match self.filter.as_ref() {
+            None => ALL_STATUS_MASK,
+            Some(expr) => upper_bound_status_mask_expr(expr),
+        }
+    }
 }
 
 /// Pre-compile a Temporal visibility filter once before scanning shard slots.
@@ -1433,6 +1543,41 @@ pub(crate) fn apply_order_by(
         let mut keyed: Vec<(Option<ExtractedAttr>, (u64, WorkflowExecutionInfo))> = Vec::new();
         for item in items.iter() {
             keyed.push((extract_field_value(&item.1, &key.field)?, item.clone()));
+        }
+        keyed.sort_by(|(a, _), (b, _)| match (a, b) {
+            (Some(a), Some(b)) if key.descending => compare_attrs(b, a),
+            (Some(a), Some(b)) => compare_attrs(a, b),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => std::cmp::Ordering::Equal,
+        });
+        for (slot, (_, item)) in items.iter_mut().zip(keyed) {
+            *slot = item;
+        }
+    }
+    Ok(())
+}
+
+/// Same stable `ORDER BY` reordering as `apply_order_by`, operating on `Arc<WorkflowExecutionInfo>`
+/// so custom-ordered queries never deep-clone non-page rows.
+pub(crate) fn apply_order_by_compiled_arc(
+    compiled: Option<&CompiledVisibilityQuery>,
+    items: &mut [(u64, std::sync::Arc<WorkflowExecutionInfo>)],
+) -> Result<(), Status> {
+    let Some(compiled) = compiled else {
+        return Ok(());
+    };
+    if compiled.order.is_empty() {
+        return Ok(());
+    }
+    for key in compiled.order.iter().rev() {
+        let mut keyed: Vec<(Option<ExtractedAttr>, (u64, std::sync::Arc<WorkflowExecutionInfo>))> =
+            Vec::with_capacity(items.len());
+        for item in items.iter() {
+            keyed.push((
+                extract_field_value(&item.1, &key.field)?,
+                (item.0, std::sync::Arc::clone(&item.1)),
+            ));
         }
         keyed.sort_by(|(a, _), (b, _)| match (a, b) {
             (Some(a), Some(b)) if key.descending => compare_attrs(b, a),

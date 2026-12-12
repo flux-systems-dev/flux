@@ -1971,6 +1971,7 @@ fn terminate_current_runs<D: IoDriver>(
             ));
         }
         cx.query_state.dirty_vis_keys.push(key);
+        cx.query_state.dirty_index_keys.push(key);
     }
     Ok(())
 }
@@ -2219,6 +2220,8 @@ fn register_reset_run<D: IoDriver>(
     }
     cx.query_state.dirty_vis_keys.push(target.base_key);
     cx.query_state.dirty_vis_keys.push(new_key);
+    cx.query_state.dirty_index_keys.push(target.base_key);
+    cx.query_state.dirty_index_keys.push(new_key);
 }
 
 impl ShardEdgeHandle {
@@ -2286,6 +2289,7 @@ impl ShardEdgeHandle {
         ) {
             let _ = reply.send(Err(e));
         } else {
+            sync_shard_visibility_if_committed(core, driver, meta_map, query_state, commit_lsn);
             let txs = cluster_txs.to_vec();
             let net = peer_stub.clone();
             Self::complete_or_park_reply_on_quorum(

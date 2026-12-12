@@ -497,6 +497,9 @@ async fn worker_heartbeat_three_node_cluster_round_robin_consistency() {
         leader_quorum_ok: Arc::new(AtomicBool::new(true)),
         leader_addr: Arc::new(RwLock::new(Some(g0_url.clone()))),
         schedule_engine_slot: Arc::new(RwLock::new(None)),
+        visibility_index: Arc::new(RwLock::new(
+            crate::shard_visibility::ShardVisibilityIndex::new(),
+        )),
     };
 
     let (tx1, _rx1) = create_priority_shard_channel();
@@ -512,6 +515,9 @@ async fn worker_heartbeat_three_node_cluster_round_robin_consistency() {
         leader_quorum_ok: Arc::new(AtomicBool::new(false)),
         leader_addr: Arc::new(RwLock::new(Some(g0_url.clone()))),
         schedule_engine_slot: Arc::new(RwLock::new(None)),
+        visibility_index: Arc::new(RwLock::new(
+            crate::shard_visibility::ShardVisibilityIndex::new(),
+        )),
     };
 
     let (tx2, _rx2) = create_priority_shard_channel();
@@ -527,6 +533,9 @@ async fn worker_heartbeat_three_node_cluster_round_robin_consistency() {
         leader_quorum_ok: Arc::new(AtomicBool::new(false)),
         leader_addr: Arc::new(RwLock::new(Some(g0_url.clone()))),
         schedule_engine_slot: Arc::new(RwLock::new(None)),
+        visibility_index: Arc::new(RwLock::new(
+            crate::shard_visibility::ShardVisibilityIndex::new(),
+        )),
     };
 
     for (svc_h, url, listener) in [

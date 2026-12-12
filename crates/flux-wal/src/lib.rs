@@ -3,6 +3,7 @@
 
 #![deny(unsafe_op_in_unsafe_fn)]
 
+mod blob_cache;
 pub mod cas;
 pub mod sector;
 pub mod superblock;
@@ -757,6 +758,22 @@ mod tests {
             self.inner.open_segment(path, size_bytes)
         }
 
+        fn open_segment_at_least(
+            &mut self,
+            path: &std::path::Path,
+            min_size_bytes: u64,
+        ) -> std::io::Result<(flux_io::FileSlot, u64)> {
+            self.inner.open_segment_at_least(path, min_size_bytes)
+        }
+
+        fn segment_len(&self, file: flux_io::FileSlot) -> std::io::Result<u64> {
+            self.inner.segment_len(file)
+        }
+
+        fn grow_segment(&mut self, file: flux_io::FileSlot, new_size_bytes: u64) -> std::io::Result<()> {
+            self.inner.grow_segment(file, new_size_bytes)
+        }
+
         fn register_dma_pool(&mut self, pool: &DmaBufferPool) -> std::io::Result<()> {
             self.inner.register_dma_pool(pool)
         }
@@ -903,6 +920,108 @@ mod tests {
             .expect("both corrupt non-zero superblock slots must fail open_or_init");
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
         assert_eq!(pool.available(), free_before_corrupt);
+    }
+
+    fn cas_with_read_cache(
+        seed: u64,
+        arena_sectors: u64,
+        cache_bytes: usize,
+    ) -> (HugeArena, DmaBufferPool, SimDriver, Blake3CasArena) {
+        let mut arena = HugeArena::new(4 * 1024 * 1024).unwrap();
+        let mut pool = DmaBufferPool::from_arena(&mut arena, 16);
+        let mut sim = SimDriver::new(seed);
+        let arena_bytes = arena_sectors * (SECTOR_SIZE as u64);
+        let cas_file = sim
+            .open_segment(&PathBuf::from("read_cache.cas"), arena_bytes)
+            .unwrap();
+        sim.register_dma_pool(&pool).unwrap();
+        let mut cas = Blake3CasArena::new(&mut pool, cas_file, arena_bytes, 64).unwrap();
+        cas.enable_read_cache(cache_bytes);
+        arena.seal();
+        (arena, pool, sim, cas)
+    }
+
+    /// Replaying a history reads every payload in it again. Without a copy in memory each of
+    /// those reads is a device read on the shard thread, which is what made a chat session's
+    /// turns slower the longer the session ran.
+    #[test]
+    fn a_blob_read_again_does_not_go_back_to_the_device() {
+        let (_arena, mut pool, mut sim, mut cas) = cas_with_read_cache(0xCAC4E, 64, 256 * 1024);
+        let payload = vec![0x5Au8; 6 * 1024];
+        let mut out = vec![0u8; payload.len()];
+
+        // Written before the cache holds anything of it: the first read is the device's.
+        let ticket = cas.put_blob(&mut sim, &mut pool, &payload).unwrap();
+        cas.enable_read_cache(256 * 1024);
+        cas.get_blob_into(&mut sim, &mut pool, &ticket, &mut out).unwrap();
+        assert_eq!(cas.read_cache_hits_and_misses(), (0, 1));
+        assert_eq!(out, payload);
+
+        for _ in 0..10 {
+            out.fill(0);
+            cas.get_blob_into(&mut sim, &mut pool, &ticket, &mut out).unwrap();
+            assert_eq!(out, payload);
+        }
+        assert_eq!(cas.read_cache_hits_and_misses(), (10, 1));
+    }
+
+    #[test]
+    fn a_blob_just_written_is_read_from_memory() {
+        let (_arena, mut pool, mut sim, mut cas) = cas_with_read_cache(0xCAC4F, 64, 256 * 1024);
+        let payload = vec![0xA7u8; 9 * 1024];
+        let mut out = vec![0u8; payload.len()];
+        let (ticket, _) = cas
+            .put_blob_tracked_with_gc(&mut sim, &mut pool, &payload, |_, _, _| {})
+            .unwrap();
+        cas.get_blob_into(&mut sim, &mut pool, &ticket, &mut out).unwrap();
+        assert_eq!(out, payload);
+        assert_eq!(cas.read_cache_hits_and_misses(), (1, 0));
+    }
+
+    /// A blob whose sectors were reclaimed is gone. The copy in memory must not keep it
+    /// readable, or what a read returns would depend on what happened to be cached.
+    #[test]
+    fn a_reclaimed_blob_is_not_served_from_memory() {
+        let (_arena, mut pool, mut sim, mut cas) = cas_with_read_cache(0xCAC50, 8, 256 * 1024);
+        let mut sector = [0x11u8; SECTOR_SIZE];
+        let (first, _) = cas
+            .put_blob_tracked_with_gc(&mut sim, &mut pool, &sector, |_, _, _| {})
+            .unwrap();
+        let mut out = [0u8; SECTOR_SIZE];
+        cas.get_blob_into(&mut sim, &mut pool, &first, &mut out).unwrap();
+
+        // Nothing is pinned, so filling the eight-sector arena twice over reclaims the first blob.
+        for i in 1..=16u64 {
+            sector[0..8].copy_from_slice(&i.to_le_bytes());
+            cas.put_blob_tracked_with_gc(&mut sim, &mut pool, &sector, |_, _, _| {})
+                .unwrap();
+        }
+        assert!(!cas.contains_ticket(&first));
+        let err = cas
+            .get_blob_into(&mut sim, &mut pool, &first, &mut out)
+            .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn the_read_cache_is_off_unless_enabled() {
+        let mut arena = HugeArena::new(4 * 1024 * 1024).unwrap();
+        let mut pool = DmaBufferPool::from_arena(&mut arena, 16);
+        let mut sim = SimDriver::new(0xCAC51);
+        let cas_file = sim
+            .open_segment(&PathBuf::from("no_cache.cas"), 64 * 4096)
+            .unwrap();
+        sim.register_dma_pool(&pool).unwrap();
+        let mut cas = Blake3CasArena::new(&mut pool, cas_file, 64 * 4096, 64).unwrap();
+        arena.seal();
+        assert_eq!(cas.read_cache_budget_bytes(), 0);
+
+        let payload = vec![0x42u8; 5000];
+        let mut out = vec![0u8; payload.len()];
+        let ticket = cas.put_blob(&mut sim, &mut pool, &payload).unwrap();
+        cas.get_blob_into(&mut sim, &mut pool, &ticket, &mut out).unwrap();
+        cas.get_blob_into(&mut sim, &mut pool, &ticket, &mut out).unwrap();
+        assert_eq!(cas.read_cache_hits_and_misses().0, 0);
     }
 
     #[test]
@@ -1906,5 +2025,244 @@ mod tests {
         rec.get_blob_into(&mut sim, &mut pool, &new_tb, &mut out_b)
             .unwrap();
         assert_eq!(out_b, blob_b);
+    }
+
+    #[test]
+    fn cas_auto_grow_and_crash_recovery_preserves_all_pre_and_post_growth_blobs() {
+        let mut arena = HugeArena::new(4 * 1024 * 1024).unwrap();
+        let mut pool = DmaBufferPool::from_arena(&mut arena, 16);
+        let mut sim = SimDriver::new(0xCA50_6207);
+        let path = PathBuf::from("auto_grow.cas");
+        let initial_bytes: u64 = 1024 * 1024; // 1 MiB (256 sectors)
+        let max_bytes: u64 = 4 * 1024 * 1024; // 4 MiB (1024 sectors)
+
+        let (cas_file, opened_len) = sim.open_segment_at_least(&path, initial_bytes).unwrap();
+        assert_eq!(opened_len, initial_bytes);
+        sim.register_dma_pool(&pool).unwrap();
+
+        let mut cas = Blake3CasArena::open(&sim, &mut pool, cas_file, initial_bytes, 256).unwrap();
+        cas.set_max_arena_bytes(max_bytes).unwrap();
+        assert_eq!(cas.max_sectors(), 256);
+        assert_eq!(cas.hard_max_sectors(), 1024);
+
+        // Write 40 x 64 KiB distinct blobs (2.5 MiB total > 1 MiB initial arena) with all pinned!
+        let mut payloads: Vec<Vec<u8>> = Vec::new();
+        let mut tickets: Vec<CasTicket> = Vec::new();
+        for i in 0..40usize {
+            let mut blob = vec![0u8; 64 * 1024];
+            for (idx, b) in blob.iter_mut().enumerate() {
+                *b = ((idx.wrapping_mul(17) ^ i.wrapping_mul(31)) & 0xFF) as u8;
+            }
+            let (ticket, newly_written) = cas
+                .put_blob_tracked_with_gc(&mut sim, &mut pool, &blob, |bm, max_sec, _| {
+                    for t in &tickets {
+                        let secs = (t.byte_len as u64).div_ceil(SECTOR_SIZE as u64).max(1);
+                        Blake3CasArena::mark_sector_range_in_bitmap(
+                            bm,
+                            t.start_sector as u64,
+                            secs,
+                            max_sec,
+                        );
+                    }
+                })
+                .unwrap();
+            assert!(newly_written);
+            tickets.push(ticket);
+            payloads.push(blob);
+        }
+
+        // Arena must have doubled twice: 1 MiB -> 2 MiB -> 4 MiB.
+        assert_eq!(cas.grow_count(), 2);
+        assert_eq!(cas.max_sectors(), 1024);
+        assert_eq!(sim.segment_len(cas_file).unwrap(), max_bytes);
+
+        // Hot-path write after growth (when free space exists) must remain strictly 0 allocs!
+        let hot_blob = vec![0xE7u8; 8 * 1024];
+        let mut hot_readback = vec![0u8; 8 * 1024];
+        let guard = ZeroAllocScope::enter("cas_post_grow_hot_put_and_get");
+        let (hot_ticket, hot_wrote) = cas
+            .put_blob_tracked_with_gc(&mut sim, &mut pool, &hot_blob, |bm, max_sec, _| {
+                for t in &tickets {
+                    let secs = (t.byte_len as u64).div_ceil(SECTOR_SIZE as u64).max(1);
+                    Blake3CasArena::mark_sector_range_in_bitmap(
+                        bm,
+                        t.start_sector as u64,
+                        secs,
+                        max_sec,
+                    );
+                }
+            })
+            .unwrap();
+        assert!(hot_wrote);
+        cas.get_blob_into(&mut sim, &mut pool, &hot_ticket, &mut hot_readback)
+            .unwrap();
+        guard.verify();
+        assert_eq!(hot_readback, hot_blob);
+
+        // Simulate sudden crash (`kill -9`) and reboot with the ORIGINAL `1 MiB` initial size!
+        drop(cas);
+        sim.simulate_power_loss_reset();
+
+        let (rec_file, rec_len) = sim.open_segment_at_least(&path, initial_bytes).unwrap();
+        assert_eq!(rec_len, max_bytes, "reopen must preserve grown 4 MiB file");
+        let mut rec = Blake3CasArena::open(&sim, &mut pool, rec_file, initial_bytes, 256).unwrap();
+        rec.set_max_arena_bytes(max_bytes).unwrap();
+        assert_eq!(rec.max_sectors(), 1024);
+        assert!(rec.max_entries() >= 1024);
+
+        for t in &tickets {
+            rec.replay_recovered_ticket(*t);
+        }
+        rec.replay_recovered_ticket(hot_ticket);
+
+        // Verify ALL 40 pre- and post-growth blobs + hot blob read back with exact BLAKE3 match!
+        let mut out = vec![0u8; 64 * 1024];
+        for (i, (t, expected)) in tickets.iter().zip(payloads.iter()).enumerate() {
+            rec.get_blob_into(&mut sim, &mut pool, t, &mut out)
+                .unwrap_or_else(|e| panic!("failed reading recovered blob {i}: {e}"));
+            assert_eq!(&out, expected, "blob {i} payload mismatch after crash recovery");
+        }
+        let mut out_hot = vec![0u8; 8 * 1024];
+        rec.get_blob_into(&mut sim, &mut pool, &hot_ticket, &mut out_hot)
+            .unwrap();
+        assert_eq!(out_hot, hot_blob);
+    }
+
+    #[test]
+    fn cas_reserved_completion_headroom_rejects_admission_while_allowing_completions() {
+        let mut arena = HugeArena::new(4 * 1024 * 1024).unwrap();
+        let mut pool = DmaBufferPool::from_arena(&mut arena, 16);
+        let mut sim = SimDriver::new(0xCA50_9208);
+        let arena_bytes: u64 = 1024 * 1024; // 1 MiB = 256 sectors; 8% reserved = 20 sectors -> limit = 236
+        let (cas_file, _) = sim
+            .open_segment_at_least(&PathBuf::from("headroom.cas"), arena_bytes)
+            .unwrap();
+        sim.register_dma_pool(&pool).unwrap();
+
+        let mut cas = Blake3CasArena::open(&sim, &mut pool, cas_file, arena_bytes, 256).unwrap();
+        assert_eq!(Blake3CasArena::reserved_completion_sectors(256), 20);
+        assert!(cas.is_at_hard_ceiling());
+        assert!(cas.has_admission_headroom());
+
+        // Pin 29 x 32 KiB blobs = 232 sectors (<= 236 admission limit).
+        let mut pinned: Vec<CasTicket> = Vec::new();
+        for i in 0..29usize {
+            let mut blob = vec![(i as u8).wrapping_add(1); 32 * 1024];
+            blob[0] = i as u8;
+            let (t, _) = cas
+                .put_blob_tracked_with_gc_priority(
+                    &mut sim,
+                    &mut pool,
+                    &blob,
+                    false,
+                    |bm, max_sec, _| {
+                        for pt in &pinned {
+                            let secs = (pt.byte_len as u64).div_ceil(SECTOR_SIZE as u64).max(1);
+                            Blake3CasArena::mark_sector_range_in_bitmap(
+                                bm,
+                                pt.start_sector as u64,
+                                secs,
+                                max_sec,
+                            );
+                        }
+                    },
+                )
+                .unwrap();
+            pinned.push(t);
+        }
+
+        // Attempting another 32 KiB admission blob (232 + 8 = 240 > 236) MUST fail with StorageFull!
+        let rejected_blob = vec![0xAAu8; 32 * 1024];
+        let err = cas
+            .put_blob_tracked_with_gc_priority(
+                &mut sim,
+                &mut pool,
+                &rejected_blob,
+                false,
+                |bm, max_sec, _| {
+                    for pt in &pinned {
+                        let secs = (pt.byte_len as u64).div_ceil(SECTOR_SIZE as u64).max(1);
+                        Blake3CasArena::mark_sector_range_in_bitmap(
+                            bm,
+                            pt.start_sector as u64,
+                            secs,
+                            max_sec,
+                        );
+                    }
+                },
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::StorageFull);
+
+        // Completion-priority (`allow_headroom = true`) MUST succeed inside the reserved 8% headroom!
+        let completion_blob = vec![0xBBu8; 16 * 1024]; // 4 sectors -> 236 total, then another 16 KiB -> 240!
+        let (comp_t1, _) = cas
+            .put_blob_tracked_with_gc_priority(
+                &mut sim,
+                &mut pool,
+                &completion_blob,
+                true,
+                |bm, max_sec, _| {
+                    for pt in &pinned {
+                        let secs = (pt.byte_len as u64).div_ceil(SECTOR_SIZE as u64).max(1);
+                        Blake3CasArena::mark_sector_range_in_bitmap(
+                            bm,
+                            pt.start_sector as u64,
+                            secs,
+                            max_sec,
+                        );
+                    }
+                },
+            )
+            .unwrap();
+        pinned.push(comp_t1);
+        assert!(!cas.has_admission_headroom());
+
+        let completion_blob2 = vec![0xCCu8; 16 * 1024];
+        let (_comp_t2, _) = cas
+            .put_blob_tracked_with_gc_priority(
+                &mut sim,
+                &mut pool,
+                &completion_blob2,
+                true,
+                |bm, max_sec, _| {
+                    for pt in &pinned {
+                        let secs = (pt.byte_len as u64).div_ceil(SECTOR_SIZE as u64).max(1);
+                        Blake3CasArena::mark_sector_range_in_bitmap(
+                            bm,
+                            pt.start_sector as u64,
+                            secs,
+                            max_sec,
+                        );
+                    }
+                },
+            )
+            .unwrap();
+
+        // Once completed workflows release their pins, GC reclaims space and admission succeeds!
+        pinned.truncate(10);
+        let (admitted_after_gc, _) = cas
+            .put_blob_tracked_with_gc_priority(
+                &mut sim,
+                &mut pool,
+                &rejected_blob,
+                false,
+                |bm, max_sec, _| {
+                    for pt in &pinned {
+                        let secs = (pt.byte_len as u64).div_ceil(SECTOR_SIZE as u64).max(1);
+                        Blake3CasArena::mark_sector_range_in_bitmap(
+                            bm,
+                            pt.start_sector as u64,
+                            secs,
+                            max_sec,
+                        );
+                    }
+                },
+            )
+            .unwrap();
+        let mut check_buf = vec![0u8; rejected_blob.len()];
+        cas.get_blob_into(&mut sim, &mut pool, &admitted_after_gc, &mut check_buf)
+            .unwrap();
+        assert_eq!(check_buf, rejected_blob);
     }
 }
